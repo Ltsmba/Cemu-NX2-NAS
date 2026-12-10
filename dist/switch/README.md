@@ -3,6 +3,42 @@
 The launcher and runtime use the lowercase directory `sdmc:/switch/cemu/`.
 Install the final `cemu.nro` as `sdmc:/switch/cemu/cemu.nro`.
 
+## Switch 2: Cemu NAS
+
+Cemu NAS builds only from public components; the private Switch 2 Mesa SDK is not needed.
+
+You need:
+
+- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with devkitA64, on Windows (its MSYS2 shell) or
+  Linux, and the packages listed in `dist/switch/deps/install_devkitpro_packages.sh`.
+- [ounce-devkit](https://github.com/ouncebrew/ounce-devkit), for the Switch 2 packages `libounce`,
+  `libkaihen` and `ouncevk`.
+- [drakotools](https://github.com/ouncebrew/drakotools) (`drakodef` and `drakomme`) on `PATH`, to build drako3d.
+- A checkout path without spaces (devkitPro's `make` splits paths at spaces).
+
+Then, from the repository root:
+
+```sh
+bash dist/switch/setup_dependencies.sh --skip-nvk   # submodules and Boost
+BUILD_JOBS=8 ./build_switch2_all.sh
+```
+
+The result is `switch_launcher/cemu-nx2.nro`, the launcher with both cores inside it. Copy it to
+`sdmc:/switch/cemu/`.
+
+What the build does without the SDK:
+
+- **Drako3D core:** compiles shaders with libuam2rt (`dependencies/uam2rt`). It links drako3d with one patch
+  (`dist/switch/deps/drako3d/`). The first build compiles that drako3d and installs it into
+  `$DEVKITPRO/libounce`, replacing the `libdrako3d.a` there, and CMake refuses any other drako3d library.
+  Without the patch, games on Drako3D close a few seconds after they start.
+- **Vulkan core:** links the `ouncevk` driver, prepared by `dist/switch/localize_ouncevk.sh`. OpenGL is not built.
+- **Launcher:** takes EGL/GL from `ouncevk`, and links the Tailscale engine and SMB library from the Vulkan
+  core's build (`build_switch2`).
+
+The launcher's version is `RELEASE_VERSION` (default `1.5.0-NAS`). The cores' version is `CORE_VERSION`
+(default `1.3.4`, the Cemu-nx release this fork is based on).
+
 ## Unified Mesa SDK
 
 Extract the complete Mesa 26.2.0 Switch unified SDK into
