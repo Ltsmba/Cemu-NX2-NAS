@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 struct wuxHeader_t
 {
 	unsigned int		magic0;
@@ -20,6 +22,10 @@ struct wud_t
 	unsigned int*	indexTable;
 	long long		offsetIndexTable;
 	long long		offsetSectorArray;
+	// Serializes the SetPosition -> readData pair in wud_readData. newlib pread on a
+	// devoptab device is lseek+read (not atomic), and FST reads can come from
+	// multiple threads (emulation threads, title-list scan, checksum tool).
+	std::mutex		ioMutex;
 };
 
 #define WUX_MAGIC_0	'0XUW' // "WUX0"

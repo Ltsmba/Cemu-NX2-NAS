@@ -88,6 +88,10 @@ unsigned int wud_readData(wud_t* wud, void* buffer, unsigned int length, long lo
 		length = (unsigned int)fileBytesLeft;
 	// read data
 	unsigned int readBytes = 0;
+	// Lock the SetPosition -> readData pair: newlib pread on a devoptab device is
+	// lseek+read (not atomic), so two threads reading the same wud_t could
+	// interleave positions and read the wrong bytes.
+	std::lock_guard<std::mutex> ioLock(wud->ioMutex);
 	if( wud->isCompressed == false )
 	{
 		// uncompressed read is straight forward

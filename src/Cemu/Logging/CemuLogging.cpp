@@ -181,7 +181,10 @@ void cemuLog_createLogFile(bool triggeredByCrash)
 		return;
 
 	const auto path = cemuLog_GetLogFilePath();
-	LogContext.file_stream.open(path, std::ios::out);
+	// trunc matters: without it the file keeps its previous length and the
+	// tail of the last run survives, so a shorter log looks unchanged. That
+	// hid three runs of identical output while the core was failing to boot.
+	LogContext.file_stream.open(path, std::ios::out | std::ios::trunc);
 	if (LogContext.file_stream.fail())
 	{
 		cemu_assert_debug(false);

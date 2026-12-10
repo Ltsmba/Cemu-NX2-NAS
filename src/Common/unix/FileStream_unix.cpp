@@ -220,6 +220,42 @@ bool FileStream::readU8(uint8& v)
 bool FileStream::readLine(std::string& line)
 {
 	line.clear();
+#if defined(__SWITCH__)
+	// readData is an unbuffered ::read(), so the byte-at-a-time loop below made
+	// one file-system call per byte: loading a 449 KB keys.txt took ~7.7 s of
+	// every game launch. Read 4 KB at a time instead, then seek back over what
+	// follows the line, so the descriptor's position means the same as before.
+	if (!m_isValid)
+		return false;
+	bool isEOF = true;
+	char buffer[4096];
+	for (;;)
+	{
+		const ssize_t got = ::read(m_fileDescriptor, buffer, sizeof(buffer));
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got < 0)
+			m_isValid = false;
+		if (got <= 0)
+			break;
+		isEOF = false;
+		for (ssize_t i = 0; i < got; i++)
+		{
+			const char c = buffer[i];
+			if (c == '\r')
+				continue;
+			if (c == '\n')
+			{
+				const off_t unread = static_cast<off_t>(got - i - 1);
+				if (unread > 0 && ::lseek(m_fileDescriptor, -unread, SEEK_CUR) < 0)
+					m_isValid = false;
+				return true;
+			}
+			line.push_back(c);
+		}
+	}
+	return !isEOF;
+#else
 	uint8 c;
 	bool isEOF = true;
 	while (readU8(c))
@@ -232,6 +268,7 @@ bool FileStream::readLine(std::string& line)
 		line.push_back((char)c);
 	}
 	return !isEOF;
+#endif
 }
 
 sint32 FileStream::writeData(const void* data, sint32 length)
