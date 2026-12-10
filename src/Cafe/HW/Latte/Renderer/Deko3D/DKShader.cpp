@@ -339,6 +339,11 @@ namespace Deko3D
 			glsl.es = false;
 			glsl.enable_420pack_extension = true;
 			glsl.emit_push_constant_as_uniform_buffer = true;
+#if defined(__SWITCH2__)
+			// Cemu-nx NAS: UamBridgeSwitch2 compiles this GLSL back to SPIR-V with Vulkan rules for libuam2rt, so it keeps
+			// Vulkan's built-ins (gl_VertexIndex, gl_InstanceIndex) instead of OpenGL's and SPIRV-Cross's base-instance uniform.
+			glsl.vulkan_semantics = true;
+#endif
 			cross.set_common_options(glsl);
 			return cross.compile();
 		}

@@ -1,0 +1,13 @@
+diff --git a/source/ampere/dk_device.cpp b/source/ampere/dk_device.cpp
+index 3d78fe8..0c71e3f 100644
+--- a/source/ampere/dk_device.cpp
++++ b/source/ampere/dk_device.cpp
+@@ -52,7 +52,7 @@ namespace
+ 	constexpr u64 s_clientName = 0x6433'6b64; // "dk3d"
+ 	constexpr u64 s_slotTimeoutNs = 5'000'000'000;
+ 	constexpr u8 s_kindGeneric = 0x06;
+-	constexpr u32 s_maxFreeRanges = 256;
++	constexpr u32 s_maxFreeRanges = 4096; // Cemu-nx NAS: 256 free GPU VA ranges run out under Cemu (alloc fails, the process aborts)
+ 	constexpr u32 s_maxCodeSegments = 4;
+ 
+ 	struct VaRegion

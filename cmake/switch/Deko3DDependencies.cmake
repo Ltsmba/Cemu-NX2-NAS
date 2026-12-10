@@ -32,26 +32,49 @@ endfunction()
 
 if(NINTENDO_SWITCH2)
   # Switch 2: drako3d (deko3d's API, from libounce; Deko3D/Switch2 maps <deko3d.hpp> to it). Shaders compile at run
-  # time with uam2rt from the Switch 2 Mesa SDK, behind UamBridge.h (UamBridgeSwitch2.cpp).
-  find_package(uam2rt CONFIG REQUIRED
-    PATHS "${SWITCH_MESA_SDK_ROOT}/lib/cmake/uam2rt"
-    NO_DEFAULT_PATH)
-  message(STATUS "Switch 2 shader compiler: uam2rt ${uam2rt_VERSION}")
+  # time with uam2rt, behind UamBridge.h (UamBridgeSwitch2.cpp).
+  # Cemu-nx NAS: uam2rt is the public libuam2rt from ouncebrew/uam2 (SPIR-V in, DKSH out) rather than the private
+  # Switch 2 Mesa SDK's; see dependencies/uam2rt/README.md for how it is built.
+  set(UAM2RT_ROOT "${CMAKE_SOURCE_DIR}/dependencies/uam2rt" CACHE PATH "Directory holding lib/libuam2rt.a and include/uam2rt.h")
+  foreach(_uam2rt_file "${UAM2RT_ROOT}/lib/libuam2rt.a" "${UAM2RT_ROOT}/include/uam2rt.h")
+    if(NOT EXISTS "${_uam2rt_file}")
+      message(FATAL_ERROR "libuam2rt not found: ${_uam2rt_file} (see dependencies/uam2rt/README.md)")
+    endif()
+  endforeach()
+  file(STRINGS "${UAM2RT_ROOT}/REVISION" _uam2rt_revision LIMIT_COUNT 1)
+  if(NOT _uam2rt_revision)
+    set(_uam2rt_revision "unknown")
+  endif()
+  message(STATUS "Switch 2 shader compiler: libuam2rt (ouncebrew/uam2 ${_uam2rt_revision})")
 
   add_library(uam STATIC "${CMAKE_SOURCE_DIR}/src/Cafe/HW/Latte/Renderer/Deko3D/UamBridgeSwitch2.cpp")
-  target_include_directories(uam PRIVATE "${CMAKE_SOURCE_DIR}/src")
-  target_link_libraries(uam PUBLIC uam2rt::uam2rt)
+  target_include_directories(uam PRIVATE "${CMAKE_SOURCE_DIR}/src" "${UAM2RT_ROOT}/include")
+  target_link_libraries(uam PUBLIC "${UAM2RT_ROOT}/lib/libuam2rt.a" glslang::SPIRV glslang::glslang glslang-default-resource-limits)
   # lsfg-deko3d keys its shader cache with the compiler's revision (uam's commit on the Switch).
-  set(SWITCH_UAM2RT_REVISION "uam2rt-${uam2rt_VERSION}")
+  set(SWITCH_UAM2RT_REVISION "uam2-${_uam2rt_revision}")
   set(UAM_ROOT "" CACHE PATH "Root of the pinned uam checkout (unused on the Switch 2)" FORCE)
 
   set(DEKO3D_INCLUDE_DIR "${DEVKITPRO}/libounce/include")
   set(DEKO3D_LIBRARY "${DEVKITPRO}/libounce/lib/libdrako3d.a")
   foreach(_drako3d_file "${DEKO3D_INCLUDE_DIR}/drako3d.h" "${DEKO3D_INCLUDE_DIR}/drako3d.hpp" "${DEKO3D_LIBRARY}")
     if(NOT EXISTS "${_drako3d_file}")
-      message(FATAL_ERROR "drako3d not found: ${_drako3d_file} (install ouncebrew's ounce-devkit)")
+      message(FATAL_ERROR "drako3d not found: ${_drako3d_file} (run dist/switch/deps/build_drako3d_switch2.sh)")
     endif()
   endforeach()
+  # Cemu-nx NAS: drako3d must carry our patch (more free GPU VA ranges; without it games end within seconds of
+  # loading). build_drako3d_switch2.sh writes the patched library's SHA-256 next to it; refuse any other library.
+  set(_drako3d_marker "${DEKO3D_LIBRARY}.cemu-nas")
+  file(SHA256 "${DEKO3D_LIBRARY}" _drako3d_sha256)
+  set(_drako3d_expected "")
+  if(EXISTS "${_drako3d_marker}")
+    file(STRINGS "${_drako3d_marker}" _drako3d_expected LIMIT_COUNT 1)
+  endif()
+  if(NOT _drako3d_sha256 STREQUAL _drako3d_expected)
+    message(FATAL_ERROR "${DEKO3D_LIBRARY} is not drako3d with the Cemu-nx NAS patch: "
+      "run dist/switch/deps/build_drako3d_switch2.sh (unpatched drako3d crashes games on the Drako3D renderer)")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DEKO3D_LIBRARY}" "${_drako3d_marker}")
+  message(STATUS "drako3d: patched for Cemu-nx NAS (${_drako3d_sha256})")
   add_library(deko3d INTERFACE)
   target_include_directories(deko3d BEFORE INTERFACE
     "${CMAKE_SOURCE_DIR}/src/Cafe/HW/Latte/Renderer/Deko3D/Switch2")
