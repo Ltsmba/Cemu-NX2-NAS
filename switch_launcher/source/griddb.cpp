@@ -261,11 +261,22 @@ static bool json_object_number(const std::string &object, const char *field, lon
   return true;
 }
 
+// Whether griddb_global_init initialised the socket layer itself, and so must
+// shut it down. When Tailscale is on, the launcher starts it first and the
+// layer is already up: libnx then answers AlreadyInitialized, which is not a
+// failure. Treating it as one disabled every artwork download for the session
+// whenever Tailscale was on.
+static bool g_ownsSockets = false;
+
 bool griddb_global_init(void) {
   if (g_networkReady) return true;
-  if (R_FAILED(socketInitializeDefault())) return false;
+  const Result rc = socketInitializeDefault();
+  const bool already = rc == MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+  if (R_FAILED(rc) && !already) return false;
+  g_ownsSockets = !already;
   if (curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK) {
-    socketExit();
+    if (g_ownsSockets) socketExit();
+    g_ownsSockets = false;
     return false;
   }
   g_networkReady = true;
@@ -274,7 +285,8 @@ bool griddb_global_init(void) {
 void griddb_global_exit(void) {
   if (!g_networkReady) return;
   curl_global_cleanup();
-  socketExit();
+  if (g_ownsSockets) socketExit();
+  g_ownsSockets = false;
   g_networkReady = false;
 }
 

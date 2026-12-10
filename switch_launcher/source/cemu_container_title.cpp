@@ -1,6 +1,9 @@
 #include "cemu_container_title.h"
 
+#include "SwitchStorage.h"
+
 #include <switch.h>
+#include <sys/stat.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include <zarchive/zarchivereader.h>
@@ -14,6 +17,8 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string_view>
 #include <vector>
 
@@ -264,34 +269,67 @@ bool parseKey(std::string text, AesKey &key) {
   return true;
 }
 
-void addKey(std::vector<AesKey> &keys, const AesKey &key) {
-  if (std::find(keys.begin(), keys.end(), key) == keys.end())
-    keys.push_back(key);
-}
+// keys.txt is parsed once and reused for every disc image (2026-12-08).
+// Before, each WUD/WUX re-read the whole file (about 13k keys) and removed
+// duplicates with a linear search per key, which made indexing a large library
+// slow. The cache is rebuilt when the file's path, size or date changes.
+std::shared_ptr<const std::vector<AesKey>> cachedKeysFile(const std::string &keysPath) {
+  static std::mutex mutex;
+  static std::string cachedPath;
+  static off_t cachedSize = -1;
+  static time_t cachedModified = 0;
+  static std::shared_ptr<const std::vector<AesKey>> cached;
 
-std::vector<AesKey> loadKeys(const std::string &discPath, const std::string &keysPath) {
-  std::vector<AesKey> keys;
-  std::string adjacent = discPath;
-  size_t dot = adjacent.find_last_of('.');
-  if (dot == std::string::npos) adjacent += ".key";
-  else adjacent.replace(dot, std::string::npos, ".key");
-  if (FILE *file = fopen(adjacent.c_str(), "rb")) {
-    AesKey key{};
-    if (fread(key.data(), 1, key.size(), file) == key.size())
-      addKey(keys, key);
-    fclose(file);
-  }
+  struct stat info{};
+  const bool exists = stat(keysPath.c_str(), &info) == 0;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (cached && cachedPath == keysPath &&
+      cachedSize == (exists ? info.st_size : -1) &&
+      cachedModified == (exists ? info.st_mtime : 0))
+    return cached;
 
+  auto keys = std::make_shared<std::vector<AesKey>>();
   if (FILE *file = fopen(keysPath.c_str(), "r")) {
+    std::set<AesKey> seen;
     char line[1024];
     while (fgets(line, sizeof(line), file)) {
       AesKey key{};
-      if (parseKey(line, key))
-        addKey(keys, key);
+      if (parseKey(line, key) && seen.insert(key).second)
+        keys->push_back(key);
     }
     fclose(file);
   }
-  return keys;
+  cachedPath = keysPath;
+  cachedSize = exists ? info.st_size : -1;
+  cachedModified = exists ? info.st_mtime : 0;
+  cached = std::move(keys);
+  return cached;
+}
+
+// A key file next to the disc image ("Game.wux" -> "Game.key").
+// On an SMB share each probe is a network round trip, and almost no game has
+// one. When the share's directory listing is already known (the disc itself is
+// in it) and lists no .key file, the probe is skipped.
+bool loadAdjacentKey(const std::string &discPath, AesKey &key) {
+  std::string adjacent = discPath;
+  size_t dot = adjacent.find_last_of('.');
+  size_t slash = adjacent.find_last_of('/');
+  if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
+    adjacent += ".key";
+  else
+    adjacent.replace(dot, std::string::npos, ".key");
+  if (discPath.rfind("cemusmb_", 0) == 0) {
+    struct stat info{};
+    if (SwitchStorage::GetCachedSmbStat(discPath, &info) &&
+        !SwitchStorage::GetCachedSmbStat(adjacent, &info))
+      return false;
+  }
+  bool loaded = false;
+  if (FILE *file = fopen(adjacent.c_str(), "rb")) {
+    loaded = fread(key.data(), 1, key.size(), file) == key.size();
+    fclose(file);
+  }
+  return loaded;
 }
 
 bool decryptCbc(const AesKey &key, const uint8_t iv[16],
@@ -468,9 +506,14 @@ uint64_t readDiscTitleId(const std::string &path, const std::string &keysPath,
     return 0;
   }
 
-  std::vector<AesKey> keys = loadKeys(path, keysPath);
+  // The adjacent key is tried first, then every key from keys.txt.
   AesKey discKey{};
-  if (keys.empty() || !findDiscKey(disc, keys, discKey)) {
+  std::vector<AesKey> adjacentKeys(1);
+  if (!loadAdjacentKey(path, adjacentKeys[0]))
+    adjacentKeys.clear();
+  const auto fileKeys = cachedKeysFile(keysPath);
+  if ((adjacentKeys.empty() || !findDiscKey(disc, adjacentKeys, discKey)) &&
+      (fileKeys->empty() || !findDiscKey(disc, *fileKeys, discKey))) {
     if (error) *error = "Could not decrypt the WUD/WUX metadata with the available keys.";
     return 0;
   }

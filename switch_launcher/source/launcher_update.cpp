@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 #ifndef CEMU_SWITCH_RELEASE_VERSION
-#define CEMU_SWITCH_RELEASE_VERSION "1.3.4"
+#define CEMU_SWITCH_RELEASE_VERSION "1.5.0-NAS"
 #endif
 
 #ifndef CEMU_SWITCH_VERSION
@@ -31,9 +31,9 @@
 namespace
 {
 	constexpr char kLatestReleaseUrl[] =
-		"https://api.github.com/repos/NaGaa95/Cemu-nx/releases/latest";
+		"https://api.github.com/repos/Ltsmba/Cemu-nx-NAS/releases/latest";
 	constexpr char kReleaseAssetPrefix[] =
-		"https://github.com/NaGaa95/Cemu-nx/releases/download/";
+		"https://github.com/Ltsmba/Cemu-nx-NAS/releases/download/";
 	constexpr std::size_t kMaxReleaseResponse = 2 * 1024 * 1024;
 	constexpr std::uint64_t kMinimumNroSize = 1024 * 1024;
 	constexpr std::uint64_t kMaximumNroSize = 512ULL * 1024 * 1024;

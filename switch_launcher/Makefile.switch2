@@ -1,4 +1,5 @@
-# Cemu launcher for the Switch 2 (kaiHEN): cemu-nx2.nro, built with libounce and the Switch 2 Mesa SDK's EGL/GL.
+# Cemu launcher for the Switch 2 (kaiHEN): cemu-nx2.nro, built with libounce and EGL/GL from the Switch 2 Mesa SDK
+# when it is prepared, otherwise from the public OunceVK package ($DEVKITPRO/portlibs/switch2).
 #
 #   make -f Makefile.switch2 [SWITCH2_CORE_BUILD=../build_switch2] [SWITCH2_MESA_SDK=../dependencies/switch2_mesa_sdk]
 #
@@ -14,9 +15,9 @@ ifeq ($(wildcard $(DEVKITPRO)/libounce/switch2_rules),)
 $(error "No Switch 2 devkit (libounce) in $(DEVKITPRO): install https://github.com/ouncebrew/ounce-devkit")
 endif
 
-APP_TITLE	:=	Cemu
-APP_AUTHOR	:=	naga
-RELEASE_VERSION	?=	1.3.4
+APP_TITLE	:=	Cemu NAS
+APP_AUTHOR	:=	naga - NAS fork by Ltsmba
+RELEASE_VERSION	?=	1.5.0-NAS
 APP_VERSION	?=	$(RELEASE_VERSION)
 
 TOPDIR ?= $(CURDIR)
@@ -27,13 +28,30 @@ BUILD		:=	build_nx2
 SOURCES		:=	source source_switch2 ../src/platform/switch/common
 DATA		:=	data
 SWITCH2_CORE_BUILD	?=	$(TOPDIR)/../build_switch2
-SWITCH2_MESA_SDK	?=	$(TOPDIR)/../dependencies/switch2_mesa_sdk
+SWITCH2_MESA_SDK	?=	$(if $(wildcard $(TOPDIR)/../dependencies/switch2_mesa_sdk/lib/libEGL.a),$(TOPDIR)/../dependencies/switch2_mesa_sdk,$(DEVKITPRO)/portlibs/switch2)
 INCLUDES	:=	../src/platform/switch/common \
 			../src/platform/switch \
 			../dependencies/ZArchive/include \
 			source
+# Tailscale: the engine, its driver and the runtime, all built and staged by
+# Cemu's CMake under SWITCH2_CORE_BUILD. The launcher links them rather than
+# recompiling them, so there is one set of build rules. Optional: without a
+# preceding Cemu build there is no Tailscale here, and TSNX_LIBS is simply empty.
+TSNX_DIR := $(SWITCH2_CORE_BUILD)/dependencies/tsnx
+TSNX_STAGED := $(TSNX_DIR)/staged
+ifeq ($(wildcard $(TSNX_DIR)/libtsnx_runtime.a),)
+  TSNX_LIBS :=
+  TSNX_INCLUDES :=
+else
+  TSNX_LIBS := $(TSNX_DIR)/libtsnx_runtime.a \
+               $(TSNX_DIR)/libtsnx_driver.a \
+               $(TSNX_STAGED)/lib/libtsnx_ffi.a
+  TSNX_INCLUDES := $(TSNX_STAGED)/include
+endif
+
 EXTRA_INCLUDES	:=	$(SWITCH2_CORE_BUILD)/_deps/rapidjson-src/include \
-			$(SWITCH2_CORE_BUILD)/_deps/libsmb2-src/include
+			$(SWITCH2_CORE_BUILD)/_deps/libsmb2-src/include \
+			$(TSNX_INCLUDES)
 ROMFS		:=	romfs_nx2	# the Switch 2 cores
 ICON		:=	Cemu.jpg
 
@@ -65,11 +83,12 @@ LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,-Map,$(notdir $*
 
 STORAGE_LIBS := $(SWITCH2_CORE_BUILD)/_deps/libsmb2-build/lib/libsmb2.a
 ARCHIVE_LIBS := $(SWITCH2_CORE_BUILD)/dependencies/ZArchive/libzarchive.a
+
 # (the SDK's libEGL.a is a linker script for its merged EGL/GL/NVK archive, -lmesa_local)
 MESA_LIBS := $(SWITCH2_MESA_SDK)/lib/libEGL.a
-LIBS	:=	$(STORAGE_LIBS) $(ARCHIVE_LIBS) \
+LIBS	:=	$(STORAGE_LIBS) $(ARCHIVE_LIBS) $(TSNX_LIBS) \
 			-lSDL2_ttf -lharfbuzz -lfreetype -lbz2 -lSDL2_image -lpng16 -ljpeg -lwebp -lSDL2 \
-			$(MESA_LIBS) -lcurl -lturbojpeg -lzstd -lexpat -lz -lstdc++ -lm -lpthread -lkaihen -lnx
+			$(MESA_LIBS) -lcurl -lturbojpeg -lzstd -lz -lstdc++ -lm -lpthread -lkaihen -lnx
 
 LIBDIRS	:= $(SWITCH2_MESA_SDK) $(PORTLIBS) $(LIBNX)
 

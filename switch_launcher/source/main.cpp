@@ -38,6 +38,17 @@
 #include "cemu_settings.h"
 #include "gfxpacks.h"
 #include "shader_packs.h"
+// Tailscale: the engine, linked into the launcher so the Network
+// settings screen can start it without launching a game.
+#include "tsnx.h"
+#include "tsnx_app.h"
+#include "tsnx_ssl.h"
+#include "runtime.hpp"
+#include "tsnx_interpose.h"
+// The Tailscale sign-in screen draws the login link as a QR code (Nayuki, MIT).
+#include "qrcodegen.h"
+#include <ctime>
+#include <chrono>
 #include "install.h"
 #include "forwarder.h"
 #include "launcher_update.h"
@@ -315,8 +326,8 @@ static const Choice C_bool[]     = { {"Off","false"}, {"On","true"} };
 static const Choice C_bool01[]   = { {"Off","0"}, {"On","1"} };
 static const Choice C_audioBackend[] = { {"audren","audren"}, {"audout","audout"} };
 #if defined(__SWITCH2__)
-static const Choice C_backend[]  = { {"Drako3D","deko3d"}, {"Vulkan (NVK)","vk"}, {"OpenGL (NVC0)","gl"},
-                                     {"OpenGL (Zink/NVK)","zink"} };
+// Cemu-nx NAS: no OpenGL entries; the OpenGL backends need the private Switch 2 Mesa SDK (see normalizeRenderer).
+static const Choice C_backend[]  = { {"Drako3D","deko3d"}, {"Vulkan (NVK)","vk"} };
 #else
 static const Choice C_backend[]  = { {"Deko3D","deko3d"}, {"Vulkan (NVK)","vk"}, {"OpenGL (NVC0)","gl"},
                                      {"OpenGL (Zink/NVK)","zink"} };
@@ -368,7 +379,8 @@ static const Choice C_uiLanguage[] = { {"System","system"}, {"English","en"}, {"
                                        {"Português","pt"}, {"简体中文","zh-CN"},
                                        {"繁體中文","zh-TW"} };
 
-enum { SCR_CPU, SCR_GRAPHICS, SCR_FRAMEGEN, SCR_AUDIO, SCR_OVERLAY, SCR_INPUT, SCR_COUNT };
+enum { SCR_CPU, SCR_GRAPHICS, SCR_FRAMEGEN, SCR_AUDIO, SCR_OVERLAY, SCR_INPUT,
+       SCR_NETWORK, SCR_COUNT };
 
 #ifdef __SWITCH2__
 static constexpr char CPU_BOOST_KEY[]="Wrapper/KeepCpuBoost";
@@ -449,6 +461,319 @@ static const Opt S_launcher[] = {
   O_CHOICE("Check updates at boot", "Wrapper/CheckUpdatesAtBoot", C_bool,   "true"),
 };
 struct Screen { const char *title; const Opt *opts; int n; };
+
+// Tailscale's live status. Not a setting: the engine owns it and reports it as
+// TSNX_EVENT_ADDRESSES, whose text is valid only during the callback -- so the
+// address is copied here and the UI reads this. "Disconnected" until the engine
+// has an address, then the address itself.
+// TS_LOGIN: the engine is running but this console is not signed in to a
+// tailnet; it has a login link (TSNX_EVENT_LOGIN_URL) and waits for approval.
+enum { TS_OFF = 0, TS_CONNECTING = 1, TS_ON = 2, TS_LOGIN = 3 };
+static int  g_tailscaleState = TS_OFF;
+static char g_tailscaleAddress[64] = "Disconnected";
+// The current login link, from the engine thread; read by the sign-in screen.
+static std::mutex  g_tailscaleLoginMutex;
+static std::string g_tailscaleLoginUrl;
+// Set by the engine thread when sign-in succeeds; the UI thread records it in
+// launcher.ini (Wrapper/TailscaleSignedIn) at its next frame.
+static std::atomic<bool> g_tailscaleAuthorizedEvent{false};
+// Counts the times the engine got an address after not having one. The library
+// compares it to the value it last saw, so Tailscale coming up is noticed even
+// when it went down and up again while a settings screen was open.
+static std::atomic<unsigned> g_tailscaleUpCount{0};
+
+// The engine, in THIS process. The launcher and the core are separate programs
+// that only ever meet by envSetNextLoad chaining -- the core replaces the
+// launcher -- so a toggle here cannot ask the core to do anything. It has to run
+// the engine itself. The two share /switch/cemu/tailscale/state, so they are one
+// node, not two (upstream: "they share node keys").
+namespace LauncherTsnx
+{
+    constexpr const char *kStateDir  = "/switch/cemu/tailscale";
+    constexpr const char *kStatePath = "/switch/cemu/tailscale/state";
+    // The login link, also as a file, for a user who would rather type it on a
+    // computer than scan the QR code. Deleted once sign-in succeeds.
+    constexpr const char *kLoginLinkPath = "sdmc:/switch/cemu/tailscale/login.txt";
+
+    constexpr const char *kControlUrl = "https://controlplane.tailscale.com";
+
+    std::unique_ptr<tsnx::Runtime> s_runtime;
+
+    // The engine calls this from its own thread. text is valid only during the
+    // callback, so the address is copied into g_tailscaleAddress.
+    void ClearLoginLink()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_tailscaleLoginMutex);
+            g_tailscaleLoginUrl.clear();
+        }
+        remove(kLoginLinkPath);
+    }
+
+    void OnEvent(const TsnxEvent &ev)
+    {
+        switch (ev.kind)
+        {
+        case TSNX_EVENT_ADDRESSES:
+            if (ev.text && ev.text[0])
+            {
+                snprintf(g_tailscaleAddress, sizeof(g_tailscaleAddress), "%s", ev.text);
+                if (g_tailscaleState != TS_ON) g_tailscaleUpCount++;
+                g_tailscaleState = TS_ON;
+            }
+            break;
+        case TSNX_EVENT_AUTHORIZED:
+            // Signed in (now, or already from the saved state). No address yet:
+            // connecting. The link is spent.
+            ClearLoginLink();
+            g_tailscaleAuthorizedEvent = true;
+            if (g_tailscaleState == TS_OFF || g_tailscaleState == TS_LOGIN)
+                g_tailscaleState = TS_CONNECTING;
+            break;
+        case TSNX_EVENT_LOGIN_URL:
+            // Not signed in: the engine waits for this link to be approved. The
+            // sign-in screen (Settings > Network > Sign in) shows it as a QR code.
+            if (ev.text && ev.text[0])
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_tailscaleLoginMutex);
+                    g_tailscaleLoginUrl = ev.text;
+                }
+                if (FILE *file = fopen(kLoginLinkPath, "w"))
+                {
+                    fprintf(file, "%s\n", ev.text);
+                    fclose(file);
+                }
+            }
+            g_tailscaleState = TS_LOGIN;
+            snprintf(g_tailscaleAddress, sizeof(g_tailscaleAddress), "Sign-in needed");
+            break;
+        case TSNX_EVENT_ERROR:
+            // Once connected, an error is the control connection dropping (the
+            // server closes its long poll now and then). The engine reconnects
+            // by itself and the tunnel keeps working, so stay connected rather
+            // than showing the console as off.
+            if (g_tailscaleState == TS_ON) break;
+            g_tailscaleState = TS_OFF;
+            snprintf(g_tailscaleAddress, sizeof(g_tailscaleAddress), "%s",
+                     ev.text && ev.text[0] ? ev.text : "Disconnected");
+            break;
+        default:
+            return;
+        }
+        // Wake a static screen so it redraws the new state (and the library can
+        // react to Tailscale coming up). SDL_PushEvent is thread-safe.
+        SDL_Event wake{};
+        wake.type = SDL_USEREVENT;
+        wake.user.code = 0x54534E58;  // 'TSNX'
+        SDL_PushEvent(&wake);
+    }
+
+    // The engine's panic hook. It must not return; the release profile aborts.
+    extern "C" void tsnx_platform_panic(const uint8_t *msg, size_t len)
+    {
+        (void)msg; (void)len;
+        std::abort();
+    }
+    extern "C" void tsnx_platform_random(uint8_t *buf, size_t len)
+    {
+        randomGet(buf, len);
+    }
+
+    bool Start()
+    {
+        // Attach() moves s_runtime into the socket layer, so the layer says
+        // whether an engine is already running; a second Start() would make two.
+        if (s_runtime || tsnx_interpose_active()) return true;
+
+        // The engine needs libnx sockets, which may already be up: a second
+        // socketInitializeDefault() returns AlreadyInitialized, which is not a
+        // failure. Only fail when nothing is there.
+        const Result sockRc = socketInitializeDefault();
+        if (R_FAILED(sockRc) && sockRc != MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized))
+        {
+            g_tailscaleState = TS_OFF;
+            snprintf(g_tailscaleAddress, sizeof(g_tailscaleAddress), "No network");
+            return false;
+        }
+
+        // TLS goes through the console's ssl service, which checks certificate
+        // dates by the console's clock -- so only trust the dates when the clock
+        // is plausible. Same as the core, and upstream's app.
+        bool corrected = false;
+        const uint64_t sane = tsnx_sane_unix_time(
+            static_cast<uint64_t>(std::time(nullptr)), kControlUrl, &corrected);
+        const bool clock_right = sane != 0 && !corrected;
+        tsnx_ssl_init(clock_right ? 1 : 0);
+
+        mkdir(kStateDir, 0777);  // EEXIST is fine; a real failure shows up in Start()
+
+        tsnx::RuntimeConfig cfg;
+        cfg.control_url = kControlUrl;
+        cfg.auth_key    = storeGet(g_global, "Wrapper/TailscaleAuthKey", "");
+        cfg.hostname    = "cemu-nx2";
+        cfg.state_path  = kStatePath;
+        cfg.udp_port    = 0;  // any free port; failure means DERP only, which is fine
+        cfg.on_event    = OnEvent;
+
+        std::string error;
+        s_runtime = tsnx::Runtime::Start(cfg, &error);
+        if (!s_runtime)
+        {
+            // Show the engine's own reason (a missing state file, a bad control
+            // URL) rather than a bare "Not connected".
+            g_tailscaleState = TS_OFF;
+            snprintf(g_tailscaleAddress, sizeof(g_tailscaleAddress), "%s",
+                     error.empty() ? "Not connected" : error.c_str());
+            return false;
+        }
+        // Raise the overlay socket-buffer budget before Attach() takes the
+        // runtime. The launcher starts its OWN engine, so it needs its own budget.
+        {
+            const int budgetKb = atoi(storeGet(g_global, "Wrapper/TailscaleBufferKB", "640"));
+            const size_t budget =
+                (budgetKb > 0 ? static_cast<size_t>(budgetKb) : 640) * 1024;
+            s_runtime->With([&](TsnxEngine *engine) { tsnx_net_set_budget(engine, budget); });
+        }
+
+        // Hand the runtime to the socket virtualization layer so libsmb2's
+        // sockets can reach a tailnet address. Without this the layer is linked
+        // but inert.
+        tsnx_interpose_attach(std::move(s_runtime));
+        g_tailscaleState = TS_CONNECTING;
+        snprintf(g_tailscaleAddress, sizeof(g_tailscaleAddress), "Connecting...");
+        return true;
+    }
+
+    void Stop()
+    {
+        if (!tsnx_interpose_active()) return;
+        // Detach first: the layer owns the runtime, and detaching releases it.
+        tsnx_interpose_detach();
+        tsnx_ssl_exit();
+        g_tailscaleState = TS_OFF;
+        snprintf(g_tailscaleAddress, sizeof(g_tailscaleAddress), "Disconnected");
+        std::lock_guard<std::mutex> lock(g_tailscaleLoginMutex);
+        g_tailscaleLoginUrl.clear();
+    }
+
+    // A fresh engine: a new login link when the old one may have expired, or a
+    // new auth key taking effect. The device keys in the state file are kept.
+    void Restart()
+    {
+        Stop();
+        Start();
+    }
+
+    // The state file holds three keys, one per line: machine=, node=, disco=.
+    // Keep only the machine key. Tailscale knows a device by its machine key, so
+    // signing in again later brings back the same entry in the admin console
+    // (same name, same address) instead of adding "cemu-nx2-1". The node key --
+    // the actual sign-in -- is discarded, and the engine makes a new one, which
+    // has to be approved again. Like Tailscale's own logout.
+    bool KeepOnlyMachineKey()
+    {
+        std::string machine;
+        if (FILE *in = fopen(kStatePath, "r"))
+        {
+            char line[160];
+            while (fgets(line, sizeof line, in))
+                if (!strncmp(line, "machine=", 8)) machine = line;
+            fclose(in);
+        }
+        if (machine.size() < 8 + 64)
+        {
+            remove(kStatePath);
+            return false;
+        }
+        if (machine.back() != '\n') machine += '\n';
+        FILE *out = fopen(kStatePath, "w");
+        if (!out) { remove(kStatePath); return false; }
+        fputs(machine.c_str(), out);
+        if (fclose(out) != 0) { remove(kStatePath); return false; }
+        return true;
+    }
+
+    // Sign this console out of its tailnet: stop the engine, drop the sign-in
+    // (node key), the auth key and the signed-in mark. The machine key stays.
+    void SignOut()
+    {
+        Stop();
+        ClearLoginLink();
+        KeepOnlyMachineKey();
+        storeRemove(g_global, "Wrapper/TailscaleAuthKey");
+        storeRemove(g_global, "Wrapper/TailscaleSignedIn");
+        storeSet(g_global, "Wrapper/TailscaleEnabled", "false");
+    }
+
+    // On the UI thread, once per frame: records a sign-in the engine reported.
+    void PumpUi()
+    {
+        if (!g_tailscaleAuthorizedEvent.exchange(false)) return;
+        if (strcmp(storeGet(g_global, "Wrapper/TailscaleSignedIn", "false"), "true") != 0)
+        {
+            storeSet(g_global, "Wrapper/TailscaleSignedIn", "true");
+            storeSave(g_global, LAUNCHER_INI);
+        }
+    }
+
+    // Whether this console has joined a tailnet. The state file is created
+    // before sign-in, so it proves nothing; an auth key or a completed sign-in does.
+    bool SignedIn()
+    {
+        if (g_tailscaleState == TS_LOGIN) return false;
+        if (g_tailscaleState == TS_ON) return true;
+        return !strcmp(storeGet(g_global, "Wrapper/TailscaleSignedIn", "false"), "true") ||
+               storeGet(g_global, "Wrapper/TailscaleAuthKey", "")[0] != 0;
+    }
+
+    // Bring the engine in line with the setting. Called when the toggle changes.
+    void Apply()
+    {
+        const bool want = !strcmp(storeGet(g_global, "Wrapper/TailscaleEnabled", "false"),
+                                  "true");
+        if (want) Start();
+        else      Stop();
+    }
+
+    bool IsRunning() { return static_cast<bool>(s_runtime); }
+
+    // Block until the engine has an address, or for at most timeoutMs.
+    //
+    // Start() returns at once and the engine connects on its own thread, so a
+    // mount issued straight afterwards goes out over a tailnet that is still
+    // connecting -- and times out. The settings screen already tracks this state;
+    // nothing blocked on it.
+    //
+    // Bounded, because a tailnet that never comes up must not freeze the launcher:
+    // on timeout the mount proceeds and fails as before, which is no worse than
+    // not trying.
+    bool WaitUntilUp(int timeoutMs)
+    {
+        if (g_tailscaleState == TS_ON) return true;
+        // NOT `if (!s_runtime) return false`: Attach() MOVES s_runtime, so it is
+        // null here and the wait returned after 0 ms -- measured. The engine's own
+        // state is the truth: TS_ON means an address arrived, TS_OFF means it is
+        // down. The pointer says neither after the move.
+        // TS_LOGIN: not signed in, so no address is coming until the user approves
+        // the console -- waiting would only delay the launcher by the full timeout.
+        if (g_tailscaleState == TS_OFF || g_tailscaleState == TS_LOGIN) return false;
+        for (int waited = 0; waited < timeoutMs; waited += 25)
+        {
+            if (g_tailscaleState == TS_ON) return true;
+            if (g_tailscaleState == TS_OFF || g_tailscaleState == TS_LOGIN) return false;
+            SDL_Delay(25);
+        }
+        return g_tailscaleState == TS_ON;
+    }
+}  // namespace LauncherTsnx
+
+static const Opt S_network[] = {
+  O_ACTION("Sign in"),
+  O_ACTION("Sign out"),
+  O_CHOICE("Tailscale", "Wrapper/TailscaleEnabled", C_bool, "false"),
+  O_STATUS("Status"),
+};
 static const Screen g_screens[SCR_COUNT] = {
   { "CPU / Emulation",   S_cpu,      (int)(sizeof(S_cpu)/sizeof(Opt)) },
   { "Graphics",          S_graphics, (int)(sizeof(S_graphics)/sizeof(Opt)) },
@@ -456,6 +781,7 @@ static const Screen g_screens[SCR_COUNT] = {
   { "Audio",             S_audio,    (int)(sizeof(S_audio)/sizeof(Opt)) },
   { "Overlay",           S_overlay,  (int)(sizeof(S_overlay)/sizeof(Opt)) },
   { "Controller / Input / Accessories", S_input, (int)(sizeof(S_input)/sizeof(Opt)) },
+  { "Network",           S_network,  (int)(sizeof(S_network)/sizeof(Opt)) },
 };
 
 struct SettingHelpEntry {
@@ -479,7 +805,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
    "Uses the Switch hardware video decoder for Wii U H.264 movies. Disable it only when troubleshooting broken or missing in-game video playback."},
 
   {"Wrapper/Renderer", "Display backend",
-   "Selects Vulkan, native " DEKO3D_NAME ", or OpenGL. LSFG frame generation is available with Vulkan and " DEKO3D_NAME "."},
+   "Selects native " DEKO3D_NAME " or Vulkan. LSFG frame generation is available with both."},
 
   {"VSync", "Presentation",
    "Synchronizes completed frames to the display refresh to reduce tearing. It can add latency or expose performance drops when a game cannot maintain its target frame rate."},
@@ -513,6 +839,8 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"AudioDelay", "Audio latency / stability",
    "Controls Cemu's audio buffer target. Lower values reduce latency but can crackle when emulation is uneven; higher values are more stable but respond later."},
 
+  {"Wrapper/TailscaleEnabled", "Tailscale",
+   "Connects this console to your Tailscale network, so Cemu can reach a game share on another device in it. Grayed out until this console is signed in: Sign in turns it on. While this is off, games on a share reached through Tailscale are hidden from the library; they come back when the connection is up. The Status row shows the address this console was given."},
   {"Wrapper/LSFGEnabled", "Frame generation",
    "Generates one intermediate display frame for each real frame to target a smoother 2x presentation. It does not increase emulation speed and may add artifacts or latency. Available with Vulkan and " DEKO3D_NAME "."},
   {"Wrapper/LSFGFlowScale", "Frame generation quality",
@@ -593,13 +921,22 @@ static SettingHelpInfo settingHelpFor(const Opt &option) {
     for(const SettingHelpEntry &entry:SETTING_HELP)
       if(!strcmp(entry.key,option.key)) return {entry.kind,entry.text};
   }
+  if(option.type==OT_ACTION && option.label && !strcmp(option.label,"Sign in"))
+    return {"Tailscale sign-in",
+            "Joins this console to your own Tailscale network. Press A to show a QR code: scan it with your phone (or open the link shown on a computer), sign in to Tailscale and approve the console. Turns Tailscale on. Grayed out while this console is signed in."};
+  if(option.type==OT_ACTION && option.label && !strcmp(option.label,"Sign out"))
+    return {"Tailscale sign-out",
+            "Takes this console off your Tailscale network and turns Tailscale off. Its entry stays in the Tailscale admin console, so signing in again later brings back the same device with the same address. Grayed out while this console is not signed in."};
+  if(option.type==OT_STATUS && !option.key && option.label && !strcmp(option.label,"Status"))
+    return {"Live status",
+            "This console's Tailscale address once it is connected (green). Amber while connecting or waiting for sign-in; red, with the reason, when Tailscale is off or could not connect."};
   if(option.type==OT_ACTION && option.label && !strcmp(option.label,"Control mapping"))
     return {"Controller mapping",
             "Opens the press-to-bind screen for every Wii U controller input. Select a control, then press the Switch button or trigger that should activate it."};
   if(option.type==OT_STATUS && option.key && !strcmp(option.key,"cpu-cores"))
     return {"Measured value",
             "How many of the console's four CPU cores this process is allowed to use. A HOME Menu shortcut grants all four; launching through the album applet grants three and leaves core 3 idle. Install the shortcut from the applet-mode installer to get the fourth core."};
-  if(option.type==OT_STATUS)
+  if(option.type==OT_STATUS && option.label && !strcmp(option.label,"Lossless.dll"))
     return {"Required component",
             "Shows whether the Lossless Scaling frame-generation library is installed. LSFG cannot be enabled until Lossless.dll is copied to sdmc:/switch/cemu/lsfg/."};
   return {"Missing exact help",
@@ -631,6 +968,19 @@ static void detectSystemLanguage() {
   }
 }
 
+#if defined(__SWITCH2__)
+// Cemu-nx NAS: the Switch 2 build ships the drako3d and Vulkan cores only (the OpenGL backends need the private
+// Switch 2 Mesa SDK), so a saved OpenGL choice (NVC0 or Zink) moves to the default renderer.
+static bool normalizeRenderer(Store &values) {
+  const char *renderer=storeGet(values,"Wrapper/Renderer",nullptr);
+  if(!renderer||!strcmp(renderer,"deko3d")||!strcmp(renderer,"vk")) return false;
+  storeSet(values,"Wrapper/Renderer",LAUNCHER_DEFAULT_RENDERER);
+  return true;
+}
+#else
+static bool normalizeRenderer(Store &) { return false; }
+#endif
+
 static void commitAll() {
   for (int s = 0; s < SCR_COUNT; s++)
     for (int i = 0; i < g_screens[s].n; i++) {
@@ -647,8 +997,10 @@ static std::vector<CemuKV> buildEffectiveSettings(const std::string &gameKey) {
   Store perGame;
   if (!gameKey.empty()) {
     const std::string path = std::string(GAMECFG_DIR) + "/" + gameKey + ".ini";
-    if (regularFileExists(path))
+    if (regularFileExists(path)) {
       storeLoad(perGame, path.c_str());
+      normalizeRenderer(perGame);
+    }
   }
   std::vector<CemuKV> out;
   for (int s = 0; s < SCR_COUNT; s++)
@@ -1789,6 +2141,7 @@ static bool beginUiFrame() {
   handleOutputSizeChange();
   if(g_pad&&!SDL_GameControllerGetAttached(g_pad)) closeController();
   pumpCoverDecodeResults();
+  LauncherTsnx::PumpUi();
   return true;
 }
 
@@ -2875,8 +3228,15 @@ struct LibraryScanState {
   Store refreshedContainerTitles;
   Store refreshedIdentities;
   Store publishedIdentities;
+  // Title IDs worked out since the UI last took them (guarded by mutex). The UI
+  // thread saves them to container_titles.ini every few seconds, so an
+  // interrupted first scan of a large library keeps the work it already did.
+  Store publishedContainerTitles;
   std::vector<std::string> completedSources;
   std::unordered_set<std::string> foundPaths;
+  // Installed (mlc01) titles this scan saw; lets a merge scan drop uninstalled ones.
+  std::unordered_set<std::string> foundInstalledKeys;
+  bool scannedInstalled=false;
   std::atomic<bool> cancel{false};
   std::atomic<bool> done{false};
   bool replace=true;
@@ -3055,6 +3415,15 @@ static void libraryScanWorker(const std::shared_ptr<LibraryScanState> &state,
     }
     if(wake) wakeUiFromWorker(0x5343414e);
   };
+  // keys.txt's size and date: part of a remembered "no title ID" entry.
+  std::string keysStamp="none";
+  {
+    struct stat keysInfo{};
+    if(stat("sdmc:/switch/cemu/keys.txt",&keysInfo)==0){
+      char stamp[64]; snprintf(stamp,sizeof(stamp),"%llx-%llx",(unsigned long long)keysInfo.st_size,(unsigned long long)keysInfo.st_mtime);
+      keysStamp=stamp;
+    }
+  }
   for(const std::string &source:sources){
     if(state->cancel.load()) break;
     if(isUnresolvedUsbSource(source)) continue;
@@ -3105,9 +3474,31 @@ static void libraryScanWorker(const std::shared_ptr<LibraryScanState> &state,
           if(parsed==4) game.fingerprint=(uint64_t)fingerprint;
         }
       }
-      if(!game.titleId) game.titleId=cemu_resolveBaseTitleId(full,titleCache,&game.titleIdError);
-      if(!isDirectory&&!game.fingerprint) game.fingerprint=fingerprintGameFile(full,info);
-      if(isDirectory&&!game.fingerprint) game.fingerprint=fingerprintGameDirectory(full,game.titleId);
+      // A file whose title ID could not be read is remembered too: such files
+      // (demo/kiosk discs without a key) were otherwise re-read over the network
+      // on every boot, about 8 s each time. The entry
+      // is reused only while the file's size and date AND keys.txt are unchanged,
+      // so adding a key, or replacing the file, makes it be read again.
+      bool rememberedNoTitle=false;
+      if(!game.titleId&&!isDirectory&&exists){
+        const std::string cached=storeGet(containerTitles,("notitle:"+game.legacyKey).c_str(),"");
+        const size_t bar=cached.find('|');
+        long long size=0,mtime=0; unsigned long long fingerprint=0; char stamp[64]{}; int consumed=0;
+        if(bar!=std::string::npos&&
+           sscanf(cached.substr(0,bar).c_str(),"%lld,%lld,%63[^,],%llx%n",&size,&mtime,stamp,&fingerprint,&consumed)==4&&
+           size==(long long)info.st_size&&mtime==(long long)info.st_mtime&&keysStamp==stamp){
+          game.fingerprint=(uint64_t)fingerprint;
+          game.titleIdError=cached.substr(bar+1);
+          rememberedNoTitle=true;
+        }
+      }
+      const bool cachedHit=game.titleId!=0||rememberedNoTitle;
+      if(!cachedHit)
+        game.titleId=cemu_resolveBaseTitleId(full,titleCache,&game.titleIdError);
+      if(!game.fingerprint){
+        if(!isDirectory) game.fingerprint=fingerprintGameFile(full,info);
+        else game.fingerprint=fingerprintGameDirectory(full,game.titleId);
+      }
       const std::string canonical=canonicalGamePath(full);
       game.key=choosePersistentGameKey(state->refreshedIdentities,state->refreshedIdentities,usedIdentities,
                                         reservedIds,reservedCanonicalPaths,
@@ -3132,31 +3523,70 @@ static void libraryScanWorker(const std::shared_ptr<LibraryScanState> &state,
                                   (unsigned long long)game.titleId,(unsigned long long)game.fingerprint);
         storeSet(state->refreshedContainerTitles,game.key.c_str(),cached);
         storeSet(state->refreshedContainerTitles,game.legacyKey.c_str(),cached);
+        if(!cachedHit){
+          std::lock_guard<std::mutex> lock(state->mutex);
+          storeSet(state->publishedContainerTitles,game.key.c_str(),cached);
+          storeSet(state->publishedContainerTitles,game.legacyKey.c_str(),cached);
+        }
+      } else if(!isDirectory&&exists&&!game.titleId){
+        std::string error=game.titleIdError;
+        for(char &c:error) if(c=='\n'||c=='\r') c=' ';
+        char numbers[160]; snprintf(numbers,sizeof(numbers),"%lld,%lld,%s,%016llx",game.fileSize,game.modified,
+                                    keysStamp.c_str(),(unsigned long long)game.fingerprint);
+        const std::string value=std::string(numbers)+"|"+error;
+        const std::string key="notitle:"+game.legacyKey;
+        storeSet(state->refreshedContainerTitles,key.c_str(),value.c_str());
+        if(!cachedHit){
+          std::lock_guard<std::mutex> lock(state->mutex);
+          storeSet(state->publishedContainerTitles,key.c_str(),value.c_str());
+        }
       }
       publish(std::move(game));
     }
   }
-  if(!state->cancel.load()) for(auto &title:cemu_scanMlcTitles(std::string(DATA_DIR)+"/mlc01")){
-    if(state->cancel.load()) break;
-    Game game; game.titleId=title.titleId; game.iconPath=title.iconPath;
-    char id[40]; snprintf(id,sizeof(id),"wiiu-installed-%016llx",(unsigned long long)title.titleId);
-    game.key=id; game.file=id;
-    const char *custom=storeGet(titles,game.key.c_str(),"");
-    game.title=custom[0]?custom:(title.name.empty()?game.key:title.name);
-    game.played=atoll(storeGet(recent,game.key.c_str(),"0"));
-    struct stat profile{};
-    game.hasCfg=stat((std::string(GAMEPROFILES_DIR)+"/"+game.key+".ini").c_str(),&profile)==0;
-    publish(std::move(game));
+  if(!state->cancel.load()){
+    auto installedTitles=cemu_scanMlcTitles(std::string(DATA_DIR)+"/mlc01");
+    state->scannedInstalled=!state->cancel.load();
+    for(auto &title:installedTitles){
+      if(state->cancel.load()) break;
+      Game game; game.titleId=title.titleId; game.iconPath=title.iconPath;
+      char id[40]; snprintf(id,sizeof(id),"wiiu-installed-%016llx",(unsigned long long)title.titleId);
+      game.key=id; game.file=id;
+      state->foundInstalledKeys.insert(game.key);
+      const char *custom=storeGet(titles,game.key.c_str(),"");
+      game.title=custom[0]?custom:(title.name.empty()?game.key:title.name);
+      game.played=atoll(storeGet(recent,game.key.c_str(),"0"));
+      struct stat profile{};
+      game.hasCfg=stat((std::string(GAMEPROFILES_DIR)+"/"+game.key+".ini").c_str(),&profile)==0;
+      publish(std::move(game));
+    }
   }
   state->done=true;
   wakeUiFromWorker(0x5343414e);
 }
+
+// The remembered library (library_cache.tsv): see saveLibraryCache below.
+static void saveLibraryCache();
+static bool g_libraryCacheDirty=false;
+static Uint32 g_libraryCacheSavedAt=0;
+// Games on an SMB share that cannot be reached: not shown (they cannot be
+// launched), but kept and saved with the library, so they come back at once when
+// the share mounts. See reconcileOfflineGames.
+static std::vector<Game> g_offlineGames;
 
 static void stopGameScan() {
   const auto state=g_libraryScan;
   if(!state) return;
   state->cancel=true;
   if(state->worker.joinable()) state->worker.join();
+  // Keep the title IDs this scan already worked out (a game launched, or the
+  // launcher closed, in the middle of a long first scan).
+  if(!state->refreshedContainerTitles.kv.empty()){
+    for(const KV &entry:state->refreshedContainerTitles.kv)
+      storeSet(g_containerTitles,entry.k.c_str(),entry.v.c_str());
+    storeSave(g_containerTitles,CONTAINER_TITLES_INI);
+  }
+  if(g_libraryCacheDirty) saveLibraryCache();
   g_libraryScan.reset();
 }
 
@@ -3181,11 +3611,204 @@ static void startGameScan(std::vector<std::string> sources,bool replace=true) {
   g_libraryScan=std::move(state);
 }
 
+// ---- Remembered library (2026-12-08) ---------------------------------------
+// The finished game list is saved to library_cache.tsv. At boot it is shown at
+// once, before any share is mounted; the scans then reconcile it in the
+// background: new files are added, files that are gone are removed (only for a
+// source whose listing completed), and files whose size or date changed are
+// indexed again (container_titles.ini is keyed on size and date).
+// USB games are not saved: their umsN: paths change between boots.
+static const char *LIBRARY_CACHE_FILE="sdmc:/switch/cemu/library_cache.tsv";
+static constexpr const char *LIBRARY_CACHE_HEADER="# Cemu launcher library v1";
+
+static std::string libraryCacheEscape(const std::string &text) {
+  std::string out; out.reserve(text.size());
+  for(char c:text){
+    if(c=='\\') out+="\\\\";
+    else if(c=='\t') out+="\\t";
+    else if(c=='\n') out+="\\n";
+    else if(c=='\r') out+="\\r";
+    else out+=c;
+  }
+  return out;
+}
+
+static std::string libraryCacheUnescape(const std::string &text) {
+  std::string out; out.reserve(text.size());
+  for(size_t i=0;i<text.size();i++){
+    if(text[i]!='\\'||i+1>=text.size()){ out+=text[i]; continue; }
+    const char next=text[++i];
+    out+=next=='t'?'\t':next=='n'?'\n':next=='r'?'\r':next;
+  }
+  return out;
+}
+
+static bool libraryCacheKeeps(const Game &game) {
+  if(game.key.empty()) return false;
+  if(game.path.empty()) return game.key.rfind("wiiu-installed-",0)==0;
+  return !isUsbStoragePath(game.path)&&!isUnresolvedUsbSource(game.path);
+}
+
+static void saveLibraryCache() {
+  std::string text=std::string(LIBRARY_CACHE_HEADER)+"\n";
+  std::vector<const Game*> all;
+  all.reserve(g_games.size()+g_offlineGames.size());
+  std::unordered_set<std::string> shown;
+  for(const Game &game:g_games){ all.push_back(&game); shown.insert(game.key); }
+  for(const Game &game:g_offlineGames) if(!shown.count(game.key)) all.push_back(&game);
+  for(const Game *entry:all){
+    const Game &game=*entry;
+    if(!libraryCacheKeeps(game)) continue;
+    char numbers[160];
+    snprintf(numbers,sizeof(numbers),"%016llx\t%016llx\t%lld\t%lld\t%lld\t%d",
+             (unsigned long long)game.titleId,(unsigned long long)game.fingerprint,
+             game.fileSize,game.modified,game.added,game.hasCfg?1:0);
+    text+=libraryCacheEscape(game.key)+"\t"+libraryCacheEscape(game.legacyKey)+"\t"+
+          libraryCacheEscape(game.file)+"\t"+libraryCacheEscape(game.path)+"\t"+
+          libraryCacheEscape(game.storageId)+"\t"+libraryCacheEscape(game.title)+"\t"+
+          numbers+"\t"+libraryCacheEscape(game.iconPath)+"\n";
+  }
+  mkdir(DATA_DIR,0777);
+  writeAtomicText(LIBRARY_CACHE_FILE,text);
+  g_libraryCacheDirty=false;
+  g_libraryCacheSavedAt=SDL_GetTicks();
+}
+
+// Fills g_games from library_cache.tsv. Only games under a configured source
+// (or installed titles) come back. Returns how many were restored.
+static int loadLibraryCache(const std::vector<std::string> &sources) {
+  recoverAtomicFile(LIBRARY_CACHE_FILE);
+  FILE *file=fopen(LIBRARY_CACHE_FILE,"rb");
+  if(!file) return 0;
+  std::string text;
+  char buffer[16384]; size_t got=0;
+  while((got=fread(buffer,1,sizeof(buffer),file))>0) text.append(buffer,got);
+  fclose(file);
+  int restored=0;
+  size_t start=0;
+  bool header=true;
+  while(start<text.size()){
+    size_t end=text.find('\n',start);
+    if(end==std::string::npos) end=text.size();
+    std::string line=text.substr(start,end-start);
+    start=end+1;
+    if(header){
+      header=false;
+      if(line!=LIBRARY_CACHE_HEADER) return 0;  // unknown format: ignored
+      continue;
+    }
+    if(line.empty()) continue;
+    std::vector<std::string> fields;
+    size_t fieldStart=0;
+    for(;;){
+      const size_t tab=line.find('\t',fieldStart);
+      fields.push_back(libraryCacheUnescape(line.substr(fieldStart,tab==std::string::npos?std::string::npos:tab-fieldStart)));
+      if(tab==std::string::npos) break;
+      fieldStart=tab+1;
+    }
+    if(fields.size()!=13) continue;
+    Game game;
+    game.key=fields[0]; game.legacyKey=fields[1]; game.file=fields[2]; game.path=fields[3];
+    game.storageId=fields[4];
+    game.titleId=strtoull(fields[6].c_str(),nullptr,16);
+    game.fingerprint=strtoull(fields[7].c_str(),nullptr,16);
+    game.fileSize=atoll(fields[8].c_str()); game.modified=atoll(fields[9].c_str());
+    game.added=atoll(fields[10].c_str()); game.hasCfg=fields[11]=="1";
+    game.iconPath=fields[12];
+    if(!libraryCacheKeeps(game)) continue;
+    if(!game.path.empty()&&std::none_of(sources.begin(),sources.end(),[&](const std::string &source){
+         return !isUsbStoragePath(source)&&!isUnresolvedUsbSource(source)&&pathAtOrBelow(game.path,source);
+       })) continue;
+    if(std::any_of(g_games.begin(),g_games.end(),[&](const Game &other){return other.key==game.key;})) continue;
+    const char *custom=storeGet(g_titles,game.key.c_str(),"");
+    if(!custom[0]&&!game.legacyKey.empty()) custom=storeGet(g_titles,game.legacyKey.c_str(),"");
+    game.title=custom[0]?std::string(custom):(fields[5].empty()?cleanTitle(game.file):fields[5]);
+    game.region=detectRegion(game.file);
+    const char *played=storeGet(g_recent,game.key.c_str(),"");
+    if(!played[0]&&!game.legacyKey.empty()) played=storeGet(g_recent,game.legacyKey.c_str(),"0");
+    game.played=atoll(played);
+    g_games.emplace_back(std::move(game));
+    restored++;
+  }
+  if(restored) applySort();
+  return restored;
+}
+
+// A share on the tailnet: a 100.64.0.0/10 address or a MagicDNS *.ts.net name.
+// (A bare host name could be either; it is treated as a LAN share.)
+static bool smbShareNeedsTailnet(const SwitchStorage::SmbShare &share) {
+  unsigned a=0,b=0,c=0,d=0; char tail=0;
+  if(sscanf(share.server.c_str(),"%u.%u.%u.%u%c",&a,&b,&c,&d,&tail)==4)
+    return a==100&&b>=64&&b<=127;
+  std::string host=share.server;
+  for(char &ch:host) ch=(char)tolower((unsigned char)ch);
+  while(!host.empty()&&host.back()=='.') host.pop_back();
+  return host.size()>7&&host.compare(host.size()-7,7,".ts.net")==0;
+}
+
+// Tailscale is switched on and this console has joined a tailnet.
+static bool tailnetUsable() {
+  return !strcmp(storeGet(g_global,"Wrapper/TailscaleEnabled","false"),"true")&&
+         LauncherTsnx::SignedIn();
+}
+
+// Hides the games of SMB shares that cannot be reached, and brings them back
+// when their share is reachable again. Unreachable means: a tailnet share while
+// Tailscale is off or not signed in; or, once the startup mounts have finished
+// (mountsSettled), an auto-mount share that is not mounted -- its mount was tried
+// and failed. A share without auto-mount keeps its games: launching one connects
+// it on demand (ensurePathMounted).
+static void reconcileOfflineGames(bool mountsSettled) {
+  struct ShareReach { std::string root; bool reachable; };
+  std::vector<ShareReach> reach;
+  const bool tailnet=tailnetUsable();
+  for(const auto &share:loadSmbSharesFromStore()){
+    const std::string root=SwitchStorage::SmbRootPath(share.id);
+    if(root.empty()) continue;
+    bool reachable=true;
+    if(smbShareNeedsTailnet(share)&&!tailnet) reachable=false;
+    else if(mountsSettled&&share.autoMount&&!SwitchStorage::IsSmbMounted(share.id)) reachable=false;
+    reach.push_back({root,reachable});
+  }
+  auto reachable=[&](const Game &game){
+    if(game.path.rfind("cemusmb_",0)!=0) return true;
+    for(const ShareReach &entry:reach)
+      if(pathAtOrBelow(game.path,entry.root)) return entry.reachable;
+    return false;  // its share was removed
+  };
+  bool changed=false;
+  for(auto iterator=g_games.begin();iterator!=g_games.end();){
+    if(reachable(*iterator)){ ++iterator; continue; }
+    releaseGameArtwork(*iterator);
+    iterator->triedCover=iterator->triedBackground=false;
+    iterator->coverQueued=iterator->backgroundQueued=false;
+    // A scan can publish a game again after it was hidden: keep one copy.
+    const std::string &key=iterator->key;
+    auto existing=std::find_if(g_offlineGames.begin(),g_offlineGames.end(),
+                               [&](const Game &other){return other.key==key;});
+    if(existing!=g_offlineGames.end()) *existing=std::move(*iterator);
+    else g_offlineGames.push_back(std::move(*iterator));
+    iterator=g_games.erase(iterator);
+    changed=true;
+  }
+  for(auto iterator=g_offlineGames.begin();iterator!=g_offlineGames.end();){
+    if(!reachable(*iterator)){ ++iterator; continue; }
+    const std::string &key=iterator->key;
+    if(std::none_of(g_games.begin(),g_games.end(),[&](const Game &other){return other.key==key;})){
+      g_games.emplace_back(std::move(*iterator));
+      changed=true;
+    }
+    iterator=g_offlineGames.erase(iterator);
+  }
+  if(changed) applySort();
+}
+
 static bool pumpGameScan() {
   const auto state=g_libraryScan;
   if(!state) return false;
   std::vector<Game> batch;
   Store publishedIdentities;
+  Store publishedContainerTitles;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
     // Stable-identity migration and file checks still happen on the SDL
@@ -3198,6 +3821,12 @@ static bool pumpGameScan() {
       state->ready.pop_front();
     }
     publishedIdentities.kv.swap(state->publishedIdentities.kv);
+    publishedContainerTitles.kv.swap(state->publishedContainerTitles.kv);
+  }
+  if(!publishedContainerTitles.kv.empty()){
+    for(const KV &entry:publishedContainerTitles.kv)
+      storeSet(g_containerTitles,entry.k.c_str(),entry.v.c_str());
+    g_libraryCacheDirty=true;
   }
   if(!publishedIdentities.kv.empty()){
     // Persist identities at the same time games become visible. A user can
@@ -3214,9 +3843,17 @@ static bool pumpGameScan() {
   for(Game &game:batch){
     migrateGameIdentity(game);
     auto existing=std::find_if(g_games.begin(),g_games.end(),[&](const Game &candidate){return candidate.key==game.key;});
+    if(existing==g_games.end()&&!game.path.empty()){
+      // A remembered entry for the same file under an older key: replace it
+      // rather than listing the file twice.
+      const std::string identity=pathIdentity(game.path);
+      existing=std::find_if(g_games.begin(),g_games.end(),[&](const Game &candidate){
+        return !candidate.path.empty()&&pathIdentity(candidate.path)==identity;
+      });
+    }
     if(existing==g_games.end()) g_games.emplace_back(std::move(game));
     else {
-      const bool metadataUnchanged=existing->fingerprint==game.fingerprint;
+      const bool metadataUnchanged=existing->fingerprint==game.fingerprint&&existing->key==game.key;
       if(metadataUnchanged){
         game.cover=existing->cover;game.triedCover=existing->triedCover;
         game.coverQueued=existing->coverQueued;game.coverRequest=existing->coverRequest;
@@ -3229,6 +3866,7 @@ static bool pumpGameScan() {
     }
   }
   if(!batch.empty()){
+    g_libraryCacheDirty=true;
     state->unsortedPublished+=batch.size();
     // Keep the first maximum-sized page ordered, then amortize sorting as the
     // library grows instead of sorting the whole vector for every tiny batch.
@@ -3248,7 +3886,9 @@ static bool pumpGameScan() {
       for(auto iterator=g_games.begin();iterator!=g_games.end();){
         const bool targeted=std::any_of(state->completedSources.begin(),state->completedSources.end(),
           [&](const std::string &source){return pathAtOrBelow(iterator->path,source);});
-        if(targeted&&!state->foundPaths.count(pathIdentity(iterator->path))){
+        const bool uninstalled=state->scannedInstalled&&iterator->path.empty()&&
+          iterator->key.rfind("wiiu-installed-",0)==0&&!state->foundInstalledKeys.count(iterator->key);
+        if((targeted&&!state->foundPaths.count(pathIdentity(iterator->path)))||uninstalled){
           releaseGameArtwork(*iterator);
           iterator=g_games.erase(iterator);
         } else ++iterator;
@@ -3265,7 +3905,13 @@ static bool pumpGameScan() {
     storeSave(g_gameIdentities,GAME_IDENTITIES_INI);
     storeSave(g_titles,TITLES_INI); storeSave(g_recent,RECENT_INI);
     applySort();
+    saveLibraryCache();
     g_libraryScan.reset();
+  } else if(g_libraryCacheDirty&&SDL_GetTicks()-g_libraryCacheSavedAt>=8000){
+    // Mid-scan checkpoint, so a long first scan is not lost if the launcher
+    // closes (or a game is launched) before it finishes.
+    storeSave(g_containerTitles,CONTAINER_TITLES_INI);
+    saveLibraryCache();
   }
   return !batch.empty();
 }
@@ -4553,6 +5199,15 @@ static bool isCpuBoostOption([[maybe_unused]] const Opt &option) {
 #endif
 }
 
+// Settings > Network > Sign in: whether this console has joined a tailnet.
+static const char *tailscaleAccountText() {
+  if(g_tailscaleState==TS_LOGIN) return "Sign-in needed";
+  return LauncherTsnx::SignedIn()?"Signed in":"Not signed in";
+}
+static bool isTailscaleAction(const Opt &option,const char *label) {
+  return option.type==OT_ACTION && option.label && !strcmp(option.label,label);
+}
+
 static int choiceIdx(const Opt &o) {
   const char *cur = iniGet(o.key, o.def);
   for (int i=0;i<o.nch;i++) if (!strcmp(o.ch[i].val, cur)) return i;
@@ -4587,9 +5242,14 @@ static void optValue(const Opt &o, char *out, int n) {
     else if(o.key&&!strcmp(o.key,"in_deadzone")) snprintf(out,n,"%s%%",iniGet(o.key,o.def));
     else snprintf(out,n,"%s", iniGet(o.key,o.def));
   }
+  else if (isTailscaleAction(o,"Sign in"))
+    snprintf(out,n,"%s",LauncherLocalization::Translate(tailscaleAccountText()).data());
+  else if (isTailscaleAction(o,"Sign out"))
+    snprintf(out,n,"%s",LauncherTsnx::SignedIn()?">":"");
   else if (o.type==OT_ACTION) snprintf(out,n,">");
   else if (o.type==OT_STATUS){
     if(o.key&&!strcmp(o.key,"cpu-cores")) snprintf(out,n,"%d / 4",allowedCpuCores());
+    else if(!o.key) snprintf(out,n,"%s",g_tailscaleAddress);
     else snprintf(out,n,"%s",regularFileExists(LSFG_DLL_FILE)?"Installed":"Missing");
   }
 }
@@ -4599,6 +5259,11 @@ static void optAdjust(const Opt &o, int dir) {
 }
 
 static bool canResetOption(const Opt &option) {
+  // Tailscale is excluded deliberately. "Reset to default" would set it to false,
+  // but off is not the correct value for it -- it is the absence of a preference --
+  // and resetting the setting while the engine keeps running leaves the toggle and
+  // the connection disagreeing. Better to offer no Y than a Y that lies.
+  if(option.key && !strcmp(option.key,"Wrapper/TailscaleEnabled")) return false;
   return option.key&&option.def&&option.type!=OT_ACTION&&option.type!=OT_STATUS;
 }
 static bool canAdjustOption(const Opt &option) {
@@ -4613,6 +5278,12 @@ static bool resetOption(const Opt &option) {
 
 static bool optionEnabled(int screen,const Opt &option) {
   if(option.type==OT_STATUS) return false;
+  // One of the two is always grayed out: Sign in while signed in, Sign out while not.
+  if(isTailscaleAction(option,"Sign in")) return !LauncherTsnx::SignedIn();
+  if(isTailscaleAction(option,"Sign out")) return LauncherTsnx::SignedIn();
+  // The toggle only means something once this console is on a tailnet. Before
+  // that, Sign in is the way to turn Tailscale on.
+  if(option.key && !strcmp(option.key,"Wrapper/TailscaleEnabled")) return LauncherTsnx::SignedIn();
   const bool nativeVulkan=!strcmp(iniGet("Wrapper/Renderer",LAUNCHER_DEFAULT_RENDERER),"vk");
   const bool nativeDeko=!strcmp(iniGet("Wrapper/Renderer",LAUNCHER_DEFAULT_RENDERER),"deko3d");
   if(!nativeVulkan && !nativeDeko && screen==SCR_FRAMEGEN) return false;
@@ -4649,7 +5320,7 @@ static void drawPageHeader(const char *title,const char *eyebrow,const char *sum
   if(detail) drawTextR(g_font_sm,SW-margin,44,fittedText(g_font_sm,detail,metadataWidth).c_str(),COL_DIM);
 }
 static void drawHeader(const char *title, const char *ctx){
-  drawPageHeader(title,"Cemu",ctx);
+  drawPageHeader(title,"Cemu NAS",ctx);
 }
 // Labels a group of rows inside a page.
 static void drawSectionHeading(const char *title,int x,int y,int width){
@@ -4844,6 +5515,7 @@ static const char *settingsScreenDescription(int screen) {
     case SCR_AUDIO: return "Controls the Wii U TV and GamePad audio streams, their volume, and the balance between output latency and stability.";
     case SCR_OVERLAY: return "Controls Cemu's in-game FPS and shader-compilation status displays and where the performance overlay appears.";
     case SCR_INPUT: return "Selects the emulated Wii U controller, local player count, rumble, stick dead zone, press-to-bind controller mappings, and Cemu's virtual USB portals for Skylanders, Disney Infinity, and LEGO Dimensions.";
+    case SCR_NETWORK: return "Joins this console to your Tailscale network and shows the address it was given. Turn Tailscale on first when a game folder or SMB share lives on another tailnet device.";
     default: return "Opens this group of Cemu settings.";
   }
 }
@@ -4901,9 +5573,23 @@ static void renderSettings(int scr,const Screen &S,int sel,int top,const char *c
     SDL_Color lc = en?(cur?COL_VAL:COL_TXT):(SDL_Color){92,98,110,255};
     SDL_Color vc = en?(cur?COL_VAL:COL_DIM):(SDL_Color){92,98,110,255};
     if(S.opts[i].type==OT_STATUS){
-      bool ok=(S.opts[i].key&&!strcmp(S.opts[i].key,"cpu-cores"))
-        ? allowedCpuCores()>=4 : regularFileExists(LSFG_DLL_FILE);
-      vc=ok?(SDL_Color){120,220,120,255}:(SDL_Color){235,125,115,255};
+      bool ok;
+      SDL_Color connecting={235,190,110,255};
+      if(S.opts[i].key&&!strcmp(S.opts[i].key,"cpu-cores"))
+        ok=allowedCpuCores()>=4;
+      else if(!S.opts[i].key)
+        ok=(g_tailscaleState==TS_ON);
+      else
+        ok=regularFileExists(LSFG_DLL_FILE);
+      // Green when connected, amber while connecting, red when off or missing.
+      vc = (!S.opts[i].key && (g_tailscaleState==TS_CONNECTING || g_tailscaleState==TS_LOGIN))
+             ? connecting
+             : (ok?(SDL_Color){120,220,120,255}:(SDL_Color){235,125,115,255});
+    }
+    else if(isTailscaleAction(S.opts[i],"Sign in")){
+      // Amber when the engine is waiting for a sign-in; grayed out (with the
+      // value "Signed in") once signed in.
+      if(g_tailscaleState==TS_LOGIN) vc=(SDL_Color){235,190,110,255};
     }
     char v[96]; optValue(S.opts[i],v,sizeof(v));
     drawSettingsRowText(LauncherLocalization::Translate(S.opts[i].label).data(),v,
@@ -5248,6 +5934,192 @@ static void runInputMappingScreen() {
   }
 }
 
+// ---- Tailscale sign-in (Settings > Network > Account) ----------------------
+// Started without an auth key, the engine sends a login link and then waits
+// until someone approves this console in a browser. The link is shown as a QR
+// code for a phone, and as text (and login.txt) for a computer.
+struct TailscaleQr {
+  std::string url;
+  int size=0;
+  std::vector<uint8_t> dark;  // size*size modules, 1 = dark
+};
+
+static void encodeTailscaleQr(const std::string &url,TailscaleQr &qr){
+  qr.url=url; qr.size=0; qr.dark.clear();
+  if(url.empty()) return;
+  std::vector<uint8_t> temp(qrcodegen_BUFFER_LEN_MAX),code(qrcodegen_BUFFER_LEN_MAX);
+  if(!qrcodegen_encodeText(url.c_str(),temp.data(),code.data(),qrcodegen_Ecc_MEDIUM,
+                           qrcodegen_VERSION_MIN,qrcodegen_VERSION_MAX,qrcodegen_Mask_AUTO,true))
+    return;
+  qr.size=qrcodegen_getSize(code.data());
+  qr.dark.resize((size_t)qr.size*qr.size);
+  for(int y=0;y<qr.size;y++)
+    for(int x=0;x<qr.size;x++)
+      qr.dark[(size_t)y*qr.size+x]=qrcodegen_getModule(code.data(),x,y)?1:0;
+}
+
+// Side length of the drawn code (with its 4-module quiet zone) within box.
+static int tailscaleQrSide(const TailscaleQr &qr,int box){
+  const int span=qr.size+8;
+  return std::max(2,box/span)*span;
+}
+
+static void drawTailscaleQr(const TailscaleQr &qr,int x,int y,int box){
+  const int quiet=4,span=qr.size+quiet*2;
+  const int module=std::max(2,box/span);
+  fillRect(x,y,module*span,module*span,(SDL_Color){255,255,255,255});
+  const SDL_Color ink={0,0,0,255};
+  for(int row=0;row<qr.size;row++){
+    int col=0;
+    while(col<qr.size){
+      if(!qr.dark[(size_t)row*qr.size+col]){ col++; continue; }
+      int end=col;
+      while(end<qr.size&&qr.dark[(size_t)row*qr.size+end]) end++;
+      fillRect(x+(quiet+col)*module,y+(quiet+row)*module,(end-col)*module,module,ink);
+      col=end;
+    }
+  }
+}
+
+static void runTailscaleSignIn(){
+  // The engine is what fetches the link, so sign-in turns Tailscale on.
+  if(strcmp(storeGet(g_global,"Wrapper/TailscaleEnabled","false"),"true")!=0){
+    storeSet(g_global,"Wrapper/TailscaleEnabled","true");
+    storeSave(g_global,LAUNCHER_INI);
+  }
+  // TS_OFF with the engine still attached means it reported an error: start over.
+  if(!tsnx_interpose_active()||g_tailscaleState==TS_OFF) LauncherTsnx::Restart();
+
+  TailscaleQr qr;
+  Uint32 connectedAt=0;
+  beginScreenFx();
+  for(;;){
+    if(!beginUiFrame()) return;
+    SDL_Event e;
+    navRepeat();
+    while(pollUiEvent(e)){
+      pumpStick(e);
+      int tx=0,ty=0;
+      const TouchKind touch=touchFeed(e,&tx,&ty);
+      if(touch==TOUCH_TAP&&ty<topBarH()) return;
+      if(e.type!=SDL_CONTROLLERBUTTONDOWN) continue;
+      const int button=e.cbutton.button;
+      if(button==BTN_CANCEL) return;
+      if(connectedAt) continue;
+      if(button==BTN_Y){
+        // A fresh engine asks for a fresh link (the old one may have expired).
+        LauncherTsnx::Restart();
+        encodeTailscaleQr("",qr);
+        toastStatic("Requesting a new sign-in code");
+      } else if(button==BTN_X){
+        char key[256];
+        if(promptTextModeStatic("Tailscale auth key","",key,sizeof(key),true,false,
+                                "Create one in the Tailscale admin console under Settings > Keys.",
+                                "tskey-auth-...")){
+          const std::string normalized=trim(key);
+          memset(key,0,sizeof(key));
+          if(!normalized.empty()){
+            storeSet(g_global,"Wrapper/TailscaleAuthKey",normalized.c_str());
+            storeSave(g_global,LAUNCHER_INI);
+            LauncherTsnx::Restart();
+            encodeTailscaleQr("",qr);
+          }
+        }
+        beginScreenFx();
+      }
+    }
+
+    std::string url;
+    {
+      std::lock_guard<std::mutex> lock(g_tailscaleLoginMutex);
+      url=g_tailscaleLoginUrl;
+    }
+    if(url!=qr.url) encodeTailscaleQr(url,qr);
+    const int state=g_tailscaleState;
+    if(state==TS_ON&&!connectedAt) connectedAt=SDL_GetTicks();
+    if(connectedAt&&SDL_GetTicks()-connectedAt>2000){
+      toastStatic("Signed in to Tailscale");
+      return;
+    }
+
+    clearUiBackground();
+    drawHeaderStatic("Tailscale sign-in","Settings > Network");
+    const int top=topBarH()+24;
+    const int box=std::min(SH-top-96,440);
+    const int qrX=64;
+    glassPanel(qrX-12,top-12,box+24,box+24);
+    const bool haveCode=qr.size>0&&state==TS_LOGIN;
+    if(haveCode){
+      const int side=tailscaleQrSide(qr,box);
+      drawTailscaleQr(qr,qrX+(box-side)/2,top+(box-side)/2,box);
+    } else {
+      const char *inBox=connectedAt?tr("Connected"):
+                        state==TS_OFF?tr("No code"):tr("Getting a sign-in code...");
+      drawTextC(g_font,qrX+box/2,top+box/2-fontHeight(g_font)/2,inBox,
+                connectedAt?(SDL_Color){120,220,140,255}:COL_DIM);
+    }
+
+    const int textX=qrX+box+56;
+    const int textW_=SW-textX-56;
+    const int lh=fontHeight(g_font)+10;
+    const int lhSmall=fontHeight(g_font_sm)+6;
+    int y=top;
+    auto line=[&](TTF_Font *font,int height,const char *text,SDL_Color color,int maxLines){
+      const int width=textW(font,text);
+      const int lines=std::max(1,std::min(maxLines,(width+textW_-1)/std::max(1,textW_)));
+      drawWrapped(font,textX,y,textW_,height,maxLines,text,color);
+      y+=lines*height;
+    };
+    line(g_font,lh,tr("1. Scan the code with your phone's camera."),COL_TXT,2);
+    line(g_font,lh,tr("2. Sign in to your Tailscale account."),COL_TXT,2);
+    line(g_font,lh,tr("3. Approve this console (Connect)."),COL_TXT,2);
+    y+=lh/2;
+    if(haveCode){
+      line(g_font_sm,lhSmall,tr("Or open this link on a computer:"),COL_DIM,2);
+      const char *shown=url.c_str();
+      if(!strncmp(shown,"https://",8)) shown+=8;
+      line(g_font_sm,lhSmall,shown,COL_HI,3);
+      line(g_font_sm,lhSmall,tr("Also saved to sdmc:/switch/cemu/tailscale/login.txt"),COL_DIM,2);
+      line(g_font_sm,lhSmall,tr("Phone shows an error? Open the link on a computer instead."),COL_DIM,2);
+    }
+
+    // Status, at the bottom of the text column.
+    std::string status;
+    SDL_Color statusColor=COL_VAL;
+    if(connectedAt){
+      status=std::string(tr("Connected as "))+g_tailscaleAddress;
+      statusColor={120,220,140,255};
+    } else if(state==TS_LOGIN){
+      status=tr("Waiting for approval...");
+      statusColor={235,190,110,255};
+    } else if(state==TS_OFF){
+      status=std::string(g_tailscaleAddress)+" - "+tr("press Y to try again");
+      statusColor={235,120,110,255};
+    } else {
+      status=tr("Contacting Tailscale...");
+      statusColor=COL_DIM;
+    }
+    y=std::max(y+lh/2,top+box-2*lh);
+    line(g_font,lh,status.c_str(),statusColor,2);
+
+    drawLocalizedFooter("Y  New code       X  Use an auth key       B  Back");
+    drawFadeIn();
+    SDL_RenderPresent(g_ren);
+    waitForNextUiFrame(true);
+  }
+}
+
+// Settings > Network > Sign out (enabled only while signed in).
+static void runTailscaleSignOut(){
+  if(!confirmBoxStatic("Sign out of Tailscale?",{
+       "This console will leave your tailnet.",
+       "Signing in again later brings back the same device, with the same address."}))
+    return;
+  LauncherTsnx::SignOut();
+  storeSave(g_global,LAUNCHER_INI);
+  toastStatic("Signed out of Tailscale");
+}
+
 static int s_setSel[2][SCR_COUNT]{}, s_setTop[2][SCR_COUNT]{};
 static void runSettings(int scr, const char *ctx) {
   Screen S=g_screens[scr];
@@ -5265,6 +6137,12 @@ static void runSettings(int scr, const char *ctx) {
   auto adjust=[&](const Opt &option,int direction){
     if(!optionEnabled(scr,option)) return;
     optAdjust(option,direction);
+    // Tailscale follows the toggle at once, so the user can back out and go
+    // straight to an SMB share on another tailnet device. Start() spawns the
+    // engine's own thread and returns immediately, so the screen stays put and
+    // the Status row shows "Connecting..." until the address arrives.
+    if(option.key && !strcmp(option.key,"Wrapper/TailscaleEnabled"))
+      LauncherTsnx::Apply();
     if(scr==SCR_FRAMEGEN && option.key && !strcmp(option.key,"Wrapper/LSFGEnabled") &&
        !strcmp(iniGet(option.key,option.def),"true") && !regularFileExists(LSFG_DLL_FILE)){
       iniSet(option.key,"false");
@@ -5310,6 +6188,14 @@ static void runSettings(int scr, const char *ctx) {
         case BTN_CONFIRM: {
           const Opt &o=S.opts[sel];
           if(o.type==OT_ACTION && scr==SCR_INPUT){ runInputMappingScreen(); beginScreenFx(); }
+          else if(o.type==OT_ACTION && scr==SCR_NETWORK){
+            // A grayed-out Sign in / Sign out does nothing.
+            if(optionEnabled(scr,o)){
+              if(isTailscaleAction(o,"Sign in")) runTailscaleSignIn();
+              else if(isTailscaleAction(o,"Sign out")) runTailscaleSignOut();
+              beginScreenFx();
+            }
+          }
           else if(o.type==OT_CHOICE && o.nch>2){ optChoosePopup(o,settingsDropdownAnchor(settingsRowY(S,top,sel),settingsRowH(),
                 [&] { renderSettings(scr,S,sel,top,ctx); })); }
           else adjust(o,1);
@@ -6197,13 +7083,14 @@ static void onlineSettingsScreen() {
 static void runSettingsRoot(const char *ctx) {
   bool global = !(ctx && *ctx);
   static const int globalOrder[] = { SCR_CPU, SCR_GRAPHICS, SCR_AUDIO, SCR_OVERLAY,
-                                     SCR_INPUT };
+                                     SCR_INPUT, SCR_NETWORK };
   static const int gameOrder[] = { SCR_FRAMEGEN, SCR_CPU, SCR_GRAPHICS, SCR_AUDIO,
                                    SCR_OVERLAY, SCR_INPUT };
   const int *order=global?globalOrder:gameOrder;
   const int nscr=global?(int)(sizeof(globalOrder)/sizeof(*globalOrder)):
                         (int)(sizeof(gameOrder)/sizeof(*gameOrder));
-  const int launcherRow=0,libraryRow=1,onlineRow=2,framegenRow=3,screenStart=4;
+  const int launcherRow=0,libraryRow=1,onlineRow=2,networkRow=3,framegenRow=4,
+            screenStart=5;
   const int langRow=screenStart+nscr;
   const int n=global?langRow+1:nscr;
   int sel=0,top=0;
@@ -6261,6 +7148,13 @@ static void runSettingsRoot(const char *ctx) {
           drawSettingsRowText(LauncherLocalization::Translate("Online & accounts").data(),
                               LauncherLocalization::Translate("Offline / Nintendo / Pretendo").data(),
                               slot,colW,labelX,valX,cur,labelColor,valueColor,false,rowH);
+        } else if(global && i==networkRow){
+          // Shows the connection state on the settings root, the same way
+          // "Library & storage" reports its shares -- so the user can see whether
+          // Tailscale is up before opening the submenu.
+          drawSettingsRowText(LauncherLocalization::Translate("Network").data(),
+                              LauncherLocalization::Translate(g_tailscaleAddress).data(),
+                              slot,colW,labelX,valX,cur,labelColor,valueColor,false,rowH);
         } else if(global && i==framegenRow){
           drawSettingsRowText(LauncherLocalization::Translate("Frame Generation").data(),
                               LauncherLocalization::Translate("LSFG 2x / Vulkan / " DEKO3D_NAME).data(),
@@ -6300,6 +7194,7 @@ static void runSettingsRoot(const char *ctx) {
           if(global && sel==launcherRow){ launcherSettingsScreen(); }
           else if(global && sel==libraryRow){ libraryStorageScreen(); }
           else if(global && sel==onlineRow){ onlineSettingsScreen(); }
+          else if(global && sel==networkRow){ runSettings(SCR_NETWORK,ctx); }
           else if(global && sel==framegenRow){ runSettings(SCR_FRAMEGEN,ctx); }
           else if(global && sel==langRow){ optChoosePopup(O_console_language,settingsDropdownAnchor(rowY(sel),rowH,drawPage)); }
           else runSettings(order[global?sel-screenStart:sel],ctx);
@@ -6318,6 +7213,9 @@ static void runSettingsRoot(const char *ctx) {
             showHelpCard("Settings","Online & accounts","Wii U network services",
                          "Selects offline, Nintendo, Pretendo, or custom network services and imports the account files Cemu needs for online play.",
                          nullptr,"Settings category");
+            else if(global && sel==networkRow)
+              showHelpCard("Settings","Network","Tailnet connectivity",
+                           settingsScreenDescription(SCR_NETWORK),nullptr,"Settings category");
           else if(global && sel==framegenRow)
             showHelpCard("Settings","Frame Generation","Display processing",
                          settingsScreenDescription(SCR_FRAMEGEN),nullptr,"Settings category");
@@ -6709,9 +7607,21 @@ static const char *gridDbErrorText(int result) {
   return "SteamGridDB returned an unexpected error.";
 }
 
+// Optional live progress for runCancellableNetworkTask: the worker writes a line
+// here (setNetworkTaskProgress) and the screen shows it under the fixed detail.
+// The stock screen showed only the fixed line ("215 games queued") for the whole
+// run, so a long download looked frozen.
+static std::mutex g_networkTaskProgressMutex;
+static std::string g_networkTaskProgress;
+static void setNetworkTaskProgress(const std::string &text){
+  { std::lock_guard<std::mutex> lock(g_networkTaskProgressMutex); g_networkTaskProgress=text; }
+  wakeUiFromWorker(0x50524f47);  // redraw a static screen
+}
+
 template <typename Work>
 static bool runCancellableNetworkTask(const char *title,const char *detail,Work work) {
   std::atomic_bool cancel{false},complete{false};
+  setNetworkTaskProgress("");
   std::thread worker([&]{ work(cancel); complete=true; wakeUiFromWorker(0x4e455457); });
   while(!complete.load(std::memory_order_acquire)){
     if(!beginUiFrame()){ cancel=true; break; }
@@ -6725,7 +7635,18 @@ static bool runCancellableNetworkTask(const char *title,const char *detail,Work 
     clearUiBackground();
     drawHeader(title,nullptr);
     const int panelWidth=std::min(940,SW-64),lineHeight=fontHeight(g_font)+8;
-    const auto lines=wrapDialogLines({cancel.load()?"Cancelling...":(detail?detail:"")},panelWidth-64);
+    std::vector<std::string> text{cancel.load()?"Cancelling...":(detail?detail:"")};
+    {
+      std::lock_guard<std::mutex> lock(g_networkTaskProgressMutex);
+      size_t start=0;
+      while(!g_networkTaskProgress.empty()&&start<=g_networkTaskProgress.size()){
+        const size_t end=g_networkTaskProgress.find('\n',start);
+        text.push_back(g_networkTaskProgress.substr(start,end==std::string::npos?std::string::npos:end-start));
+        if(end==std::string::npos) break;
+        start=end+1;
+      }
+    }
+    const auto lines=wrapDialogLines(text,panelWidth-64);
     const int panelHeight=std::max(140,(int)lines.size()*lineHeight+64);
     glassPanel((SW-panelWidth)/2,(SH-panelHeight)/2,panelWidth,panelHeight);
     int lineY=(SH-(int)lines.size()*lineHeight)/2;
@@ -6735,6 +7656,7 @@ static bool runCancellableNetworkTask(const char *title,const char *detail,Work 
   }
   cancel = cancel.load() || !complete.load();
   if(worker.joinable()) worker.join();
+  setNetworkTaskProgress("");
   return !cancel.load();
 }
 
@@ -7039,8 +7961,13 @@ static void downloadAllCovers() {
   const std::string detail=std::to_string(pending.size())+" "+uiText("games queued");
   std::atomic_int lastResult{GRIDDB_OK};
   const bool finished=runCancellableNetworkTask("Downloading artwork",detail.c_str(),[&](const std::atomic_bool &taskCancel){
+    size_t position=0;
     for(const auto &job:pending){
       if(taskCancel.load(std::memory_order_acquire)) break;
+      ++position;
+      setNetworkTaskProgress(uiText("Game")+" "+std::to_string(position)+" / "+std::to_string(pending.size())+
+                             ": "+job.title+"\n"+std::to_string(ok.load())+" "+uiText("downloaded")+", "+
+                             std::to_string(fail.load())+" "+uiText("failed or not found"));
       ArtworkResult saved;saved.gameKey=job.gameKey;saved.id=job.id;
       int result=GRIDDB_OK;
       if(saved.id<=0){
@@ -8050,6 +8977,7 @@ static int perGameMenu(Game &g) {
   const std::string downloadedPacksVersion=std::string(GRAPHICPACKS_DIR)+"/downloadedGraphicPacks/version.txt";
   bool graphicPacksDownloaded=regularFileExists(downloadedPacksVersion);
   storeLoad(g_game, gp.c_str());
+  normalizeRenderer(g_game);
   beginScreenFx();
   for(;;){
     if (!beginUiFrame()) return 0;
@@ -8495,6 +9423,16 @@ static void drawLibraryHeader(){
   const bool focused=g_libraryHeaderFocused&&g_libraryHeaderSelection==libraryTabCount();
   if(focused) roundedPanel(layout.settings.x,layout.settings.y,layout.settings.w,layout.settings.h,{255,255,255,8},COL_SEL,14,2);
   drawLibraryIcon(LibraryIcon::Settings,layout.settings.x+27,46,28,focused?COL_TXT:COL_DIM);
+
+  // Game counter, right-aligned just left of the settings button: how many games
+  // the current tab shows (All games: the whole library). "(indexing...)" while a
+  // scan or a share mount is still running, since the number can still change.
+  const int count=(int)g_visibleGames.size();
+  char counter[96];
+  snprintf(counter,sizeof(counter),"%d %s",count,tr(count==1?"game":"games"));
+  std::string label=counter;
+  if(g_libraryScan||g_libraryStoragePending) label+=std::string("  ")+tr("(indexing...)");
+  drawTextR(g_font_sm,layout.settings.x-14,46-fontHeight(g_font_sm)/2,label.c_str(),COL_DIM);
 }
 
 struct RecentLayout { int x,y,focusedWidth,width,titleY; };
@@ -8750,6 +9688,9 @@ static void cleanupLauncher() {
 #if defined(__SWITCH2__)
   stopJoyConMouse();
 #endif
+  // Stop the Tailscale engine thread before anything else goes away; otherwise
+  // the process exits with it running.
+  LauncherTsnx::Stop();
   LauncherUpdate_Shutdown();
   stopGameScan();
   stopCoverDecodeWorker();
@@ -8932,7 +9873,12 @@ static bool writeLaunchHandoff(const std::vector<CemuKV> &settings,const std::st
      !appendHandoffValue(handoff,"audio_backend",cemuKVGet(settings,"Wrapper/AudioBackend","audren")) ||
      !appendHandoffValue(handoff,"usb_skylanders",cemuKVGet(settings,"UsbSkylanders","false")) ||
      !appendHandoffValue(handoff,"usb_infinity",cemuKVGet(settings,"UsbInfinity","false")) ||
-     !appendHandoffValue(handoff,"usb_dimensions",cemuKVGet(settings,"UsbDimensions","false")))
+     !appendHandoffValue(handoff,"usb_dimensions",cemuKVGet(settings,"UsbDimensions","false")) ||
+     // Read from the global store, not `settings`: buildEffectiveSettings()
+     // only carries keys the settings UI declares, and Tailscale has no UI
+     // entry yet (Phase 3 adds one). iniGet reaches g_global.
+     !appendHandoffValue(handoff,"tailscale_enabled",iniGet("Wrapper/TailscaleEnabled","false")) ||
+     !appendHandoffValue(handoff,"tailscale_auth_key",iniGet("Wrapper/TailscaleAuthKey","")))
     return false;
   if(!gamePath.empty()) {
     if(!appendHandoffValue(handoff,"game",gamePath)) return false;
@@ -8967,6 +9913,14 @@ int main(int argc, char **argv){
   g_romfsReady = true;
   detectSystemLanguage();
   storeLoad(g_global,LAUNCHER_INI);
+  const bool rendererMigrated=normalizeRenderer(g_global);
+
+  // Bring Tailscale in line with the saved preference. The toggle reads the
+  // setting, so if it says "on" the engine must actually be running -- otherwise
+  // the row says On while Status says Disconnected, and the user has to flip the
+  // toggle twice to make them agree. Start() returns at once; the engine runs on
+  // its own thread and the Status row shows "Connecting..." until it lands.
+  LauncherTsnx::Apply();
 
   const auto pendingLaunchError=SwitchLaunch::TakeError();
   const auto addressSpaceError=SwitchLaunch::AddressSpaceError(SwitchAddressSpaceBits());
@@ -9019,11 +9973,19 @@ int main(int argc, char **argv){
       }
     }
     if(directSmbShare){
-      if(R_FAILED(socketInitializeDefault())){
+      // Already initialised when Tailscale started above: not a failure, and
+      // then the socket layer is not ours to shut down.
+      const Result socketRc=socketInitializeDefault();
+      const bool socketsAlreadyUp=socketRc==MAKERESULT(Module_Libnx,LibnxError_AlreadyInitialized);
+      if(R_FAILED(socketRc)&&!socketsAlreadyUp){
         cleanupLauncher();
         return 1;
       }
-      g_storageSocketReady=true;
+      g_storageSocketReady=!socketsAlreadyUp;
+      // A tailnet share needs the engine to have an ADDRESS first, and Start()
+      // returned at once. WaitUntilUp is bounded and returns immediately when
+      // Tailscale is off, so a LAN mount is unaffected.
+      LauncherTsnx::WaitUntilUp(8000);
       std::string error;
       if(!SwitchStorage::MountSmb(*directSmbShare,&error)){
         cleanupLauncher();
@@ -9239,7 +10201,7 @@ int main(int argc, char **argv){
     initializeLauncherDefaults();
     storeSave(g_global,LAUNCHER_INI);
   } else {
-    bool changed=themeMigrated;
+    bool changed=themeMigrated||rendererMigrated;
     int columns=atoi(storeGet(g_global,"Wrapper/GridColumns","5"));
     if(columns<3||columns>8){ storeSet(g_global,"Wrapper/GridColumns","5"); changed=true; }
     if(changed) storeSave(g_global,LAUNCHER_INI);
@@ -9263,6 +10225,12 @@ int main(int argc, char **argv){
   std::thread storageInitWorker;
   SwitchStorage::UsbSnapshot usbSnapshot,storageResolvedSnapshot;
   bool storageIntegrated=false,storageRefreshPending=false,storageMountPending=true;
+  // Set once the first startup mounts are integrated. After that the library
+  // follows share reachability (reconcileOfflineGames), and Tailscale coming up
+  // (sign-in, the toggle, a slow start) mounts the shares again and rescans them.
+  bool storageSettled=false,storageRemountScan=false,storageReconnectTailnet=false;
+  unsigned seenTailscaleUps=0;
+  Uint32 nextReconcileAt=0;
   bool storageFirstPass=true;
   uint64_t sourceConfigVersion=0,storageRequestVersion=0,storageAppliedVersion=0;
   uint64_t usbGeneration=0;
@@ -9271,17 +10239,38 @@ int main(int argc, char **argv){
     auto records=loadSavedGameSourceRecords();
     auto shares=storageMountPending?loadSmbSharesFromStore():std::vector<SwitchStorage::SmbShare>{};
     const bool initializeUsb=hasUsbSource;
+    // A tailnet share cannot mount while Tailscale is off or signed out; trying
+    // only waits for the connect timeout.
+    const bool tailnetReady=tailnetUsable();
+    // Tailscale restarted: a mounted tailnet share still holds a connection
+    // through the old engine, which is dead. Connect it again.
+    const bool reconnectTailnet=storageReconnectTailnet;
+    storageReconnectTailnet=false;
     storageRequestVersion=sourceConfigVersion;
     storageRebound.clear();storageReboundPersist=false;
     storageInitDone=false;storageIntegrated=false;
     storageRefreshPending=false;storageMountPending=false;
     g_libraryStoragePending=true;
-    storageInitWorker=std::thread([&,records=std::move(records),shares=std::move(shares),initializeUsb]() mutable {
+    storageInitWorker=std::thread([&,records=std::move(records),shares=std::move(shares),initializeUsb,tailnetReady,reconnectTailnet]() mutable {
       if(initializeUsb&&!storageInitCancel.load())
         SwitchStorage::InitializeUsb();
+      // A tailnet share needs the engine to have an ADDRESS, and Apply() returned
+      // as soon as the engine THREAD was up. Without this wait the share mounts
+      // before the address exists and fails, while a LAN share succeeds.
+      //
+      // NOT gated on IsRunning(): Attach() MOVES s_runtime, so IsRunning() is false
+      // here. WaitUntilUp returns false at once when the state is TS_OFF, so a
+      // LAN-only user does not pay for a tailnet that is switched off.
+      LauncherTsnx::WaitUntilUp(10000);
       for(const auto &share:shares){
         if(storageInitCancel.load()) break;
-        if(share.autoMount){ std::string error; SwitchStorage::MountSmb(share,&error,&storageInitCancel); }
+        if(!share.autoMount) continue;
+        if(!tailnetReady&&smbShareNeedsTailnet(share)) continue;  // Tailscale is off or signed out
+        std::string error;
+        const bool reconnect=reconnectTailnet&&smbShareNeedsTailnet(share)&&
+                             SwitchStorage::IsSmbMounted(share.id);
+        if(reconnect) SwitchStorage::ReconnectSmb(share.id,&error,&storageInitCancel);
+        else SwitchStorage::MountSmb(share,&error,&storageInitCancel);
       }
       storageResolvedSnapshot=SwitchStorage::GetUsbSnapshot();
       if(!storageInitCancel.load())
@@ -9291,8 +10280,15 @@ int main(int argc, char **argv){
       wakeUiFromWorker(0x53544f52);
     });
   };
+  // Show the remembered library at once. When it was restored, the first scan
+  // merges into it (replace=false) instead of starting from an empty list, so
+  // SMB games stay visible while the share mounts; each source's scan then
+  // removes only the games its own completed listing no longer contains.
+  const int restoredGames=loadLibraryCache(gamePaths);
+  // A tailnet share's games are not shown while Tailscale is off or signed out.
+  reconcileOfflineGames(false);
   startStorageRefresh();
-  startGameScan(localGameSources(gamePaths),true);
+  startGameScan(localGameSources(gamePaths),restoredGames==0);
 
   if (!cemu_hasConfiguredDiscKey("sdmc:/switch/cemu/keys.txt"))
     modalMessageStatic("Disc key required", {
@@ -9460,12 +10456,13 @@ int main(int argc, char **argv){
           const bool appeared=std::none_of(previousSources.begin(),previousSources.end(),
             [&](const std::string &previous){ return pathIdentity(previous)==identity; });
           const std::string id=usbStableIdForPath(source,nextSnapshot.locations);
-          if(!rescanMounted&&!appeared&&(id.empty()||!needsScan.count(id))) continue;
+          if(!rescanMounted&&!storageRemountScan&&!appeared&&(id.empty()||!needsScan.count(id))) continue;
           if(queuedSources.insert(identity).second) pendingMountedSources.push_back(source);
         }
         usbSnapshot=std::move(storageResolvedSnapshot);
         usbGeneration=usbSnapshot.generation;
         storageFirstPass=false;storageAppliedVersion=sourceConfigVersion;
+        storageRemountScan=false;
         storageRefreshPending=false;
         sel=visibleIndexForKey(selected);top=0;
         if(forwarderPending) if(Game *game=findGameByKey(forwarderKey)){
@@ -9480,6 +10477,29 @@ int main(int argc, char **argv){
       if(generation!=usbGeneration){
         usbGeneration=generation;
         storageRefreshPending=true;
+      }
+    }
+    if(storageIntegrated&&!storageRefreshPending&&!storageSettled){
+      storageSettled=true;
+      seenTailscaleUps=g_tailscaleUpCount.load();
+      nextReconcileAt=0;
+    }
+    if(storageSettled){
+      const unsigned ups=g_tailscaleUpCount.load();
+      // Only between refreshes: integrating a running one clears these flags.
+      if(ups!=seenTailscaleUps&&g_tailscaleState==TS_ON&&storageIntegrated&&!storageRefreshPending){
+        // Tailscale came up (again): mount the auto-mount shares, reconnect a
+        // tailnet share that still holds the old engine's connection, and
+        // rescan the SMB sources.
+        seenTailscaleUps=ups;
+        storageMountPending=true;
+        storageRefreshPending=true;
+        storageRemountScan=true;
+        storageReconnectTailnet=true;
+      }
+      if(storageIntegrated&&SDL_TICKS_PASSED(SDL_GetTicks(),nextReconcileAt)){
+        reconcileOfflineGames(true);
+        nextReconcileAt=SDL_GetTicks()+1000;
       }
     }
     if(storageIntegrated&&storageRefreshPending) startStorageRefresh();
@@ -9705,7 +10725,6 @@ int main(int argc, char **argv){
       }
     }
   }
-
   cleanupLauncher();
 
   if(willChain) envSetNextLoad(launchNro,launchNro);
