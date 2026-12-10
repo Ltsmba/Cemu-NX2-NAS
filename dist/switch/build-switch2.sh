@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Builds the Switch 2 (kaiHEN) core: cemu_core.nro (Vulkan/OpenGL), or the drako3d core with
-# CEMU_SWITCH_DEKO3D_RUNTIME=ON. Needs ounce-devkit in $DEVKITPRO and the Switch 2 Mesa SDK (mesa-nx).
+# Builds the Switch 2 (kaiHEN) core: cemu_core.nro (Vulkan; OpenGL too with the private Mesa SDK), or the drako3d core
+# with CEMU_SWITCH_DEKO3D_RUNTIME=ON. Needs ounce-devkit in $DEVKITPRO.
+# Cemu-nx NAS: the Switch 2 Mesa SDK (mesa-nx) is optional. Without it, the Vulkan core links the public OunceVK driver
+# (dist/switch/localize_ouncevk.sh); the drako3d core always uses libuam2rt (dependencies/uam2rt) and the patched
+# drako3d (dist/switch/deps/build_drako3d_switch2.sh, run here when it is not installed yet).
 #
 # Environment: SWITCH2_BUILD_DIR (build_switch2, or build_switch2_deko for the drako3d core), BUILD_JOBS,
 #              CEMU_SWITCH_DEKO3D_RUNTIME (OFF), CEMU_RUNTIME_OUTPUT_DIR (<build dir>/bin), RELEASE_VERSION,
@@ -56,9 +59,15 @@ fi
 
 cd "${ROOT}"
 bash "${ROOT}/dist/switch/deps/prepare_submodules.sh"
-bash "${ROOT}/dist/switch/deps/prepare_mesa_sdk_switch2.sh" \
-	"${CEMU_SWITCH2_MESA_SDK_ZIP:-${ROOT}/../mesa-nx/dist/mesa-26.3.1-switch2-horizon-sdk.zip}" \
-	"${MESA_SDK_ROOT}"
+MESA_SDK_ZIP="${CEMU_SWITCH2_MESA_SDK_ZIP:-${ROOT}/../mesa-nx/dist/mesa-26.3.1-switch2-horizon-sdk.zip}"
+if [[ -f "${MESA_SDK_ZIP}" ]]; then
+	bash "${ROOT}/dist/switch/deps/prepare_mesa_sdk_switch2.sh" "${MESA_SDK_ZIP}" "${MESA_SDK_ROOT}"
+fi
+if [[ "${CEMU_SWITCH_DEKO3D_RUNTIME}" == ON ]]; then
+	bash "${ROOT}/dist/switch/deps/build_drako3d_switch2.sh" --if-needed
+elif [[ ! -f "${MESA_SDK_ROOT}/lib/libmesa_local.a" ]]; then
+	bash "${ROOT}/dist/switch/localize_ouncevk.sh"
+fi
 
 cmake -S . -B "${BUILD_PATH}" -G Ninja \
 	-DCMAKE_TOOLCHAIN_FILE="${ROOT}/cmake/Toolchain-Switch2.cmake" \

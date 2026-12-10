@@ -42,6 +42,7 @@ bin/Cemu_*.exe
 /dependencies/switch_mesa_vulkan/
 /dependencies/switch_mesa_sdk_*/
 /dependencies/switch2_mesa_sdk/
+/dependencies/ouncevk_local/
 /switch_launcher/build_nx2/
 /switch_launcher/romfs_nx2/
 /switch_launcher/cemu-nx2.elf

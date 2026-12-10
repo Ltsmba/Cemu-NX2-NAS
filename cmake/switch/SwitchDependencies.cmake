@@ -187,17 +187,22 @@ if(NINTENDO_SWITCH2)
 set(SWITCH_MESA_SDK_ROOT "${CMAKE_SOURCE_DIR}/dependencies/switch2_mesa_sdk"
 	CACHE PATH "Path to the Switch 2 Mesa SDK prepared by dist/switch/deps/prepare_mesa_sdk_switch2.sh")
 set(SWITCH2_MESA_OBJECT "${SWITCH_MESA_SDK_ROOT}/libvulkan_local.o")
-foreach(_switch2_mesa_file IN ITEMS
-		"${SWITCH2_MESA_OBJECT}"
-		"${SWITCH_MESA_SDK_ROOT}/lib/libmesa_local.a"
-		"${SWITCH_MESA_SDK_ROOT}/lib/libEGL.a"
-		"${SWITCH_MESA_SDK_ROOT}/lib/cmake/OpenGL/OpenGLConfig.cmake")
-	if(NOT EXISTS "${_switch2_mesa_file}")
-		message(FATAL_ERROR
-			"Switch 2 Mesa SDK file not found: ${_switch2_mesa_file}\n"
-			"Run dist/switch/deps/prepare_mesa_sdk_switch2.sh (dist/switch/build-switch2.sh does).")
-	endif()
-endforeach()
+# Cemu-nx NAS: the Mesa SDK is optional. The drako3d core (CEMU_SWITCH_DEKO3D_RUNTIME=ON) compiles shaders
+# with libuam2rt (dependencies/uam2rt) and never links libmesa_local.a; without the SDK, the Vulkan core
+# links the public OunceVK driver (below). So the SDK's files are only checked when the SDK is present.
+if(NOT CEMU_SWITCH_DEKO3D_RUNTIME AND EXISTS "${SWITCH_MESA_SDK_ROOT}")
+	foreach(_switch2_mesa_file IN ITEMS
+			"${SWITCH2_MESA_OBJECT}"
+			"${SWITCH_MESA_SDK_ROOT}/lib/libmesa_local.a"
+			"${SWITCH_MESA_SDK_ROOT}/lib/libEGL.a"
+			"${SWITCH_MESA_SDK_ROOT}/lib/cmake/OpenGL/OpenGLConfig.cmake")
+		if(NOT EXISTS "${_switch2_mesa_file}")
+			message(FATAL_ERROR
+				"Switch 2 Mesa SDK file not found: ${_switch2_mesa_file}\n"
+				"Run dist/switch/deps/prepare_mesa_sdk_switch2.sh (dist/switch/build-switch2.sh does).")
+		endif()
+	endforeach()
+endif()
 link_directories(BEFORE "${SWITCH_MESA_SDK_ROOT}/lib")
 link_directories("${SWITCH_PORTLIBS}/lib")
 list(PREPEND CMAKE_PREFIX_PATH "${SWITCH_MESA_SDK_ROOT}")
@@ -206,13 +211,34 @@ add_library(SwitchVulkanDriver INTERFACE)
 target_include_directories(SwitchVulkanDriver INTERFACE
 	"${CMAKE_SOURCE_DIR}/dependencies/Vulkan-Headers/include")
 if(ENABLE_VULKAN OR ENABLE_OPENGL)
-	target_link_libraries(SwitchVulkanDriver INTERFACE
-		"${SWITCH_MESA_SDK_ROOT}/lib/libmesa_local.a"
-		"${SWITCH_PORTLIBS}/lib/libexpat.a"
-		"${SWITCH_PORTLIBS}/lib/libzstd.a"
-		"${SWITCH_PORTLIBS}/lib/libz.a"
-		stdc++
-		m)
+	if(EXISTS "${SWITCH_MESA_SDK_ROOT}/lib/libmesa_local.a")
+		target_link_libraries(SwitchVulkanDriver INTERFACE
+			"${SWITCH_MESA_SDK_ROOT}/lib/libmesa_local.a"
+			"${SWITCH_PORTLIBS}/lib/libexpat.a"
+			"${SWITCH_PORTLIBS}/lib/libzstd.a"
+			"${SWITCH_PORTLIBS}/lib/libz.a"
+			stdc++
+			m)
+	else()
+		# Cemu-nx NAS: without the private Mesa SDK, use the system OunceVK driver
+		# (devkitPro package ouncevk), but LOCALIZED (libouncevk_local.o): Cemu's Vulkan
+		# renderer owns the public vk* names as dispatch-table function pointers
+		# (VK_NO_PROTOTYPES loader pattern, bootstrapped via vk_icdGetInstanceProcAddr),
+		# so OunceVK's public vk* must be made local to avoid multiple-definition
+		# collisions. The ICD entry points stay global. dist/switch/localize_ouncevk.sh
+		# makes the object (dist/switch/build-switch2.sh runs it).
+		set(_ouncevk_local "${CMAKE_SOURCE_DIR}/dependencies/ouncevk_local/libouncevk_local.o")
+		if(NOT EXISTS "${_ouncevk_local}")
+			message(FATAL_ERROR "${_ouncevk_local} not found: run dist/switch/localize_ouncevk.sh "
+				"(needs the devkitPro package ouncevk), or prepare the Switch 2 Mesa SDK")
+		endif()
+		target_link_libraries(SwitchVulkanDriver INTERFACE
+			"${_ouncevk_local}"
+			"${SWITCH_PORTLIBS}/lib/libzstd.a"
+			"${SWITCH_PORTLIBS}/lib/libz.a"
+			stdc++
+			m)
+	endif()
 endif()
 if(ENABLE_VULKAN)
 	add_compile_definitions(VK_USE_PLATFORM_VI_NN)
@@ -302,6 +328,23 @@ FetchContent_Declare(libsmb2
 FetchContent_MakeAvailable(libsmb2)
 target_compile_options(smb2 PRIVATE -UNEED_READV -UNEED_WRITEV)
 target_compile_definitions(smb2 PRIVATE AES128_ECB_encrypt=smb2_AES128_ECB_encrypt)
+
+# Route libsmb2's sockets through Tailscale's virtualization layer. The Switch has
+# no LD_PRELOAD, so upstream's interpose shim is reached by #defining the socket
+# calls to their tsnx_* wrappers instead -- and -include puts that header ahead of
+# <sys/socket.h>, which is the only way the defines can win.
+#
+# Scoped to the smb2 target alone: Cemu's own code and every other dependency keep
+# calling libnx directly, which is what keeps the SMB read path unchanged. When
+# Tailscale is off the wrappers fall straight through to libnx.
+# Guard on the HEADER, not on tsnx_runtime: this file is included at
+# CMakeLists.txt:160, while add_subdirectory(dependencies/tsnx) is at line 295, so
+# the target does not exist yet and `if(TARGET tsnx_runtime)` was always false.
+# The header's existence is what matters, and it is knowable here.
+if(EXISTS "${CMAKE_SOURCE_DIR}/dependencies/tsnx/include/tsnx_smb2_sockets.h")
+	target_compile_options(smb2 PRIVATE
+		-include "${CMAKE_SOURCE_DIR}/dependencies/tsnx/include/tsnx_smb2_sockets.h")
+endif()
 
 # USB drives (libusbhsfs) are Switch-only: on the Switch 2, kaiHEN's usb:hs never answers and every later program's
 # service lookups then hang until a reboot, so the Switch 2 build never opens it (SwitchUsbHsFsStub.h).

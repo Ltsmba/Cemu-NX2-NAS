@@ -22,6 +22,13 @@ DRAKO3D_WORK="${DRAKO3D_WORK:-${TMPDIR:-/tmp}/drako3d-nas}"
 PATCH="$(cd "$(dirname "$0")" && pwd)/drako3d/drako3d-max-free-ranges.patch"
 LIBOUNCE="${DEVKITPRO}/libounce"
 
+# --if-needed: stop here when the installed library is already this script's build (the marker below matches it).
+if [[ "${1:-}" == "--if-needed" && -f "${LIBOUNCE}/lib/libdrako3d.a" && -f "${LIBOUNCE}/lib/libdrako3d.a.cemu-nas" ]] &&
+	[[ "$(sha256sum "${LIBOUNCE}/lib/libdrako3d.a" | cut -d' ' -f1)" == "$(head -n1 "${LIBOUNCE}/lib/libdrako3d.a.cemu-nas")" ]]; then
+	echo "drako3d with the Cemu-nx NAS patch is already installed in ${LIBOUNCE}"
+	exit 0
+fi
+
 case "${DRAKO3D_WORK}" in *" "*) echo "DRAKO3D_WORK must not contain spaces: ${DRAKO3D_WORK}" >&2; exit 1;; esac
 for tool in drakodef drakomme git make aarch64-none-elf-gcc; do
 	command -v "${tool}" > /dev/null || { echo "${tool} not found on PATH (see the comment at the top)" >&2; exit 1; }

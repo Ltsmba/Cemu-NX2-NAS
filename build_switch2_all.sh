@@ -1,10 +1,15 @@
 #!/bin/bash
 # Builds the Switch 2 (kaiHEN) package: both cores and the launcher that embeds them (switch_launcher/cemu-nx2.nro).
-# Needs ounce-devkit in $DEVKITPRO and the Switch 2 Mesa SDK zip (CEMU_SWITCH2_MESA_SDK_ZIP; default ../mesa-nx/dist/).
+# Needs ounce-devkit in $DEVKITPRO; see dist/switch/README.md ("Switch 2: Cemu NAS"). The private Switch 2 Mesa SDK
+# zip (CEMU_SWITCH2_MESA_SDK_ZIP) is optional: without it the cores use the public OunceVK driver and libuam2rt.
+#
+# Environment: BUILD_JOBS (18), RELEASE_VERSION (the launcher's version; Makefile.switch2's default, 1.5.0-NAS),
+#              CORE_VERSION (the cores' major.minor.patch: the Cemu-nx release this fork is based on, 1.3.4).
 set -euo pipefail
 
 BUILD_JOBS="${BUILD_JOBS:-18}"
-RELEASE_VERSION="${RELEASE_VERSION:-1.3.4}"
+RELEASE_VERSION="${RELEASE_VERSION:-1.5.0-NAS}"
+CORE_VERSION="${CORE_VERSION:-1.3.4}"
 case "${BUILD_JOBS}" in
 	''|*[!0-9]*|0) echo "BUILD_JOBS must be a positive integer" >&2; exit 2 ;;
 esac
@@ -17,13 +22,13 @@ export TMPDIR=/tmp TMP=/tmp TEMP=/tmp
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-echo "[1/4] Building the Switch 2 Vulkan/OpenGL core"
-SWITCH2_BUILD_DIR=build_switch2 RELEASE_VERSION="$RELEASE_VERSION" BUILD_JOBS="$BUILD_JOBS" \
+echo "[1/4] Building the Switch 2 Vulkan core"
+SWITCH2_BUILD_DIR=build_switch2 RELEASE_VERSION="$CORE_VERSION" BUILD_JOBS="$BUILD_JOBS" \
 	bash "$ROOT/dist/switch/build-switch2.sh"
 
 echo "[2/4] Building the Switch 2 drako3d core"
 CEMU_SWITCH_DEKO3D_RUNTIME=ON SWITCH2_BUILD_DIR=build_switch2_deko \
-	RELEASE_VERSION="$RELEASE_VERSION" BUILD_JOBS="$BUILD_JOBS" bash "$ROOT/dist/switch/build-switch2.sh"
+	RELEASE_VERSION="$CORE_VERSION" BUILD_JOBS="$BUILD_JOBS" bash "$ROOT/dist/switch/build-switch2.sh"
 
 echo "[3/4] Staging the Switch 2 cores"
 ROMFS2="$ROOT/switch_launcher/romfs_nx2"
