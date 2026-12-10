@@ -290,6 +290,11 @@ endif()
 
 add_subdirectory("dependencies/ih264d" EXCLUDE_FROM_ALL)
 
+# Tailscale engine: optional (needs dependencies/tsnx/).
+if(EXISTS "${CMAKE_SOURCE_DIR}/dependencies/tsnx/lib/libtsnx_ffi.a")
+	add_subdirectory(dependencies/tsnx)
+endif()
+
 if (CMAKE_OSX_ARCHITECTURES)
 	set(CEMU_ARCHITECTURE ${CMAKE_OSX_ARCHITECTURES})
 else()

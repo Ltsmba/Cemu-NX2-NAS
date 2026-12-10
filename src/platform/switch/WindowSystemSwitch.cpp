@@ -27,6 +27,7 @@
 #include "platform/switch/SwitchInput.h"
 #include "platform/switch/SwitchJit.h"
 #include "platform/switch/SwitchLSFG.h"
+#include "SwitchTsnx.h"
 #include "platform/switch/SwitchMemory.h"
 #include "platform/switch/common/SwitchAddressSpace.h"
 #include "platform/switch/SwitchOverlay.h"
@@ -405,6 +406,10 @@ namespace WindowSystem
 
 	static void ShutdownLifecycle()
 	{
+		// Stop the Tailscale engine thread before anything else goes away;
+		// otherwise it is destroyed mid-flight and exiting crashes.
+		if (SwitchTsnx::IsRunning())
+			SwitchTsnx::Stop();
 		if (s_appletHooked)
 		{
 			appletUnhook(&s_appletHookCookie);
@@ -539,6 +544,10 @@ namespace WindowSystem
 
 		SetupPaths();
 		ActiveSettings::Init();
+		// Open the log after SetupPaths, which sets s_user_data_path; before it the
+		// path is relative and the open fails. CafeSystem also opens it, but only
+		// during title boot, which a failed launch never reaches.
+		cemuLog_createLogFile(false);
 		cemuLog_log(LogType::Force, "Switch: stack region {}", SwitchMemory_DescribeStackRegion());
 
 		const unsigned addressBits = SwitchAddressSpaceBits();
@@ -582,6 +591,12 @@ namespace WindowSystem
 			(s_rendererBackend == "vk" || s_rendererBackend == "deko3d") && (lsfgEnabled == "true" || lsfgEnabled == "1"),
 			std::strtof(Handoff("lsfg_flow_scale", "0.25").c_str(), nullptr),
 			lsfgPerformance != "false" && lsfgPerformance != "0");
+		// Tailscale: join the tailnet. Off by default: the engine thread
+		// holds one of the few BSD sessions, so it is only paid for when the
+		// user asks for it. Start() is a no-op when the engine already runs.
+		if (Handoff("tailscale_enabled", "false") == "true" ||
+			Handoff("tailscale_enabled", "false") == "1")
+			SwitchTsnx::Start(Handoff("tailscale_auth_key", ""));
 #if defined(__SWITCH2__)
 		const std::string lsfg120Hz = Handoff("lsfg_120hz", "false");
 		s_lsfg120Hz = lsfg120Hz == "true" || lsfg120Hz == "1";
@@ -962,6 +977,10 @@ namespace WindowSystem
 		{
 			CommonShutdown();
 			ShutdownLifecycle();
+			// Flush before leaving: the log writer is a separate thread and this is
+			// the one path where nothing else joins it, so a failed launch would
+			// otherwise lose its log.
+			cemuLog_shutdown();
 			throw;
 		}
 		CommonShutdown();

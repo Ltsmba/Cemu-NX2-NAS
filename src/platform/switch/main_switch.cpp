@@ -14,6 +14,7 @@
 #include "config/LaunchSettings.h"
 #include "SwitchPlatform.h"
 #include "SwitchMemoryBudget.h"
+#include "SwitchTsnx.h"
 #include "common/SwitchStorage.h"
 #include "common/SwitchLaunchPolicy.h"
 #include "platform/switch/SwitchThread.h"
@@ -193,6 +194,46 @@ static bool s_hidInitialized = false;
 static bool s_socketInitialized = false;
 static bool s_storageInitialized = false;
 
+// Read one key from launcher.ini. Used to start Tailscale before the SMB mount:
+// LoadHandoff has not parsed the handoff yet at that point, and the mount itself
+// already reads this file, so the settings are available here.
+static std::string ReadTailscaleSetting(const char* key)
+{
+	FILE* file = std::fopen("sdmc:/switch/cemu/launcher.ini", "r");
+	if (!file)
+		return {};
+	char line[2048]{};
+	std::string result;
+	const size_t keyLength = std::strlen(key);
+	while (std::fgets(line, sizeof(line), file))
+	{
+		size_t length = std::strlen(line);
+		while (length && (line[length - 1] == '\r' || line[length - 1] == '\n'))
+			line[--length] = '\0';
+
+		// Skip leading whitespace, then the key, then whitespace around '='.
+		// launcher.ini is written as "Wrapper/TailscaleEnabled = true", with spaces.
+		char* cursor = line;
+		while (*cursor == ' ' || *cursor == '\t')
+			++cursor;
+		if (std::strncmp(cursor, key, keyLength) != 0)
+			continue;
+		cursor += keyLength;
+		while (*cursor == ' ' || *cursor == '\t')
+			++cursor;
+		if (*cursor != '=')
+			continue;
+		++cursor;
+		while (*cursor == ' ' || *cursor == '\t')
+			++cursor;
+
+		result.assign(cursor);
+		break;
+	}
+	std::fclose(file);
+	return result;
+}
+
 static std::string ReadLaunchGamePath()
 {
 	FILE* file = std::fopen("sdmc:/switch/cemu/switch.ini", "r");
@@ -238,6 +279,27 @@ static bool SwitchPlatformInit()
 	if (s_hidInitialized)
 		padConfigureInput(8, HidNpadStyleSet_NpadStandard);
 	s_socketInitialized = SwitchSocketInitialize();
+
+	// Start Tailscale BEFORE the SMB mount. The mount opens a socket to the share's
+	// server, and a tailnet address (100.64.0.0/10) only resolves through vsock --
+	// so mounting first sends it to libnx, which has no route, and it times out.
+	// The launcher does the same (LauncherTsnx::Apply() precedes its mounts). Read
+	// the settings from launcher.ini rather than the handoff, because LoadHandoff
+	// has not run yet at this point.
+	{
+		const std::string enabled = ReadTailscaleSetting("Wrapper/TailscaleEnabled");
+		if (enabled == "true" || enabled == "1")
+		{
+			SwitchTsnx::Start(ReadTailscaleSetting("Wrapper/TailscaleAuthKey"));
+			// Start() returns as soon as the engine THREAD is up, which is not
+			// the same as being reachable: mounting before the address arrives
+			// fails with EINVAL. Bounded, so an unreachable tailnet still fails
+			// with a real reason rather than hanging the launch.
+			if (!SwitchTsnx::WaitForAddress(10000))
+				cemuLog_log(LogType::Force, "Tailscale: no address after 10 s; SMB shares on the tailnet may not mount");
+		}
+	}
+
 	SwitchStorage::InitializeFromConfig("sdmc:/switch/cemu/launcher.ini", true, nullptr,
 	                                    ReadLaunchGamePath());
 	s_storageInitialized = true;

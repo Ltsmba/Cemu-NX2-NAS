@@ -110,6 +110,7 @@ if(PLATFORM_SWITCH)
 		platform/switch/common/SwitchPosixCompat.cpp
 		platform/switch/common/SwitchPerformance.cpp
 		platform/switch/common/SwitchStorage.cpp
+		platform/switch/SwitchTsnx.cpp
 		platform/switch/switch_stubs.cpp
 	)
 	if(NINTENDO_SWITCH2)
@@ -327,6 +328,14 @@ if (PLATFORM_SWITCH)
 		target_link_libraries(CemuBin PRIVATE SwitchVulkanDriver imguiImpl
 			smb2 kaihen
 			"-Wl,--whole-archive" CemuResource "-Wl,--no-whole-archive")
+
+	# Tailscale engine: a prebuilt Rust staticlib (see
+	# dependencies/tsnx/). Optional -- a tree without
+	# dependencies/tsnx/ builds without it.
+	if(TARGET tsnx::tsnx)
+		# tsnx_runtime brings tsnx_driver and tsnx::tsnx with it.
+		target_link_libraries(CemuBin PRIVATE tsnx_runtime)
+	endif()
 	else()
 	# The headless build still consumes fonts through imgui.
 	target_link_libraries(CemuBin PRIVATE SwitchVulkanDriver imguiImpl

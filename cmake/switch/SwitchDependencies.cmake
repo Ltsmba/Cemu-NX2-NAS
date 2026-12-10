@@ -48,6 +48,10 @@ cemu_switch_portlib(ZLIB::ZLIB   libz.a)
 cemu_switch_portlib(zstd::zstd   libzstd.a)
 cemu_switch_portlib(PNG::PNG     libpng16.a)
 set_property(TARGET PNG::PNG APPEND PROPERTY INTERFACE_LINK_LIBRARIES ZLIB::ZLIB)
+# Tailscale engine (tailscale-nx): the target tsnx::tsnx, the C driver and
+# the C++ runtime are all defined in dependencies/tsnx/CMakeLists.txt, added
+# from the top-level CMakeLists. Keeping them in one place means the optional
+# guard and the compilation rules live together.
 
 # FFmpeg's Horizon build includes Averne's NVTEGRA decoder backend.
 cemu_switch_portlib(FFmpeg::avutil      libavutil.a)
