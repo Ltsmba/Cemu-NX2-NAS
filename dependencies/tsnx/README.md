@@ -22,8 +22,9 @@ Upstream paths are relative to tailscale-nx at version 1.4.2 (commit `83749b9`).
 
 ## The change to the engine
 
-The engine archive is built from tailscale-nx with one change, published at
-[Ltsmba/tailscale-nx](https://github.com/Ltsmba/tailscale-nx): `crates/tsnx-core/src/netstack.rs`
+The engine archive is built from tailscale-nx `83749b9` with one change, commit
+[`33cf9f2`](https://github.com/Ltsmba/tailscale-nx/commit/33cf9f20b606af7c79c65bee855b793c536b81d7)
+on the `cemu-nas` branch of [Ltsmba/tailscale-nx](https://github.com/Ltsmba/tailscale-nx/tree/cemu-nas): `crates/tsnx-core/src/netstack.rs`
 raises the Horizon build's TCP receive buffer (`TCP_RX`) from 32 KB to 2 MB. Without it, a
 single connection over the tailnet tops out at a few Mbit/s.
 

@@ -116,7 +116,7 @@ MPL 2.0 allows Cemu to be combined with these, so the combined program is GPL-3.
 The source code is unaffected: each file keeps its own license.
 
 **Source code:** everything needed to build a release is in this repository. Our changes to the
-Tailscale engine are at [Ltsmba/tailscale-nx](https://github.com/Ltsmba/tailscale-nx).
+Tailscale engine are on the `cemu-nas` branch of [Ltsmba/tailscale-nx](https://github.com/Ltsmba/tailscale-nx/tree/cemu-nas).
 
 Three other components have notes of their own:
 - **drako3d**: zlib license, built with one small patch. The patch is in `dist/switch/deps/drako3d/`.

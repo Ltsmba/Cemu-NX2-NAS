@@ -33,7 +33,7 @@ whole are distributed under the [GNU GPL v3.0 or later](LICENSE.GPLv3.txt).
 
 | Component | License | Where |
 |---|---|---|
-| tailscale-nx Rust engine (`dependencies/tsnx/lib/libtsnx_ffi.a`), built with one change published at [Ltsmba/tailscale-nx](https://github.com/Ltsmba/tailscale-nx) | BSD-3-Clause | `dependencies/tsnx/LICENSE.crates`; how it is built: `dependencies/tsnx/README.md` |
+| tailscale-nx Rust engine (`dependencies/tsnx/lib/libtsnx_ffi.a`), built with one change published at [Ltsmba/tailscale-nx, branch `cemu-nas`](https://github.com/Ltsmba/tailscale-nx/tree/cemu-nas) | BSD-3-Clause | `dependencies/tsnx/LICENSE.crates`; how it is built: `dependencies/tsnx/README.md` |
 | [tailscale-rs](https://github.com/tailscale/tailscale-rs) (ported to `no_std`) | BSD-3-Clause, plus `PATENTS` | `dependencies/tsnx/LICENSE.tailscale-rs`, `PATENTS.tailscale-rs` |
 | Rust crates used by the engine | MIT, Apache-2.0, BSD, ISC or Zlib (per crate) | listed in `dependencies/tsnx/THIRD_PARTY_NOTICES.md`; texts in `dependencies/tsnx/LICENSE.crates` |
 | [QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) by Project Nayuki | MIT | launcher, Tailscale sign-in QR code |
