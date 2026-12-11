@@ -1,7 +1,7 @@
-# tsnx: the Tailscale engine used by Cemu-nx NAS
+# tsnx: the Tailscale engine used by Cemu-NX2 NAS
 
 This folder holds the parts of [tailscale-nx](https://github.com/UnderwaterOverground/tailscale-nx)
-by UnderwaterOverground that Cemu-nx NAS builds into the Switch 2 binaries, plus two small
+by UnderwaterOverground that Cemu-NX2 NAS builds into the Switch 2 binaries, plus two small
 files of our own that connect it to Cemu.
 
 ## Where each file comes from
@@ -18,7 +18,7 @@ Upstream paths are relative to tailscale-nx at version 1.4.2 (commit `83749b9`).
 | `src/runtime.cpp` | `native/runtime/runtime.cpp`, **modified** (see the notice at the top of the file) | GPL-2.0-or-later |
 | `src/vsock.cpp`, `src/vsock.hpp` | `native/vsock/`, unmodified | GPL-2.0-or-later |
 | `src/tsnx_interpose.cpp` | Based on `native/interpose/interpose.cpp`, **modified** (see the notice at the top of the file) | GPL-2.0-or-later |
-| `include/tsnx_interpose.h`, `include/tsnx_smb2_sockets.h` | New, written for Cemu-nx NAS | GPL-2.0-or-later |
+| `include/tsnx_interpose.h`, `include/tsnx_smb2_sockets.h` | New, written for Cemu-NX2 NAS | GPL-2.0-or-later |
 
 ## The change to the engine
 

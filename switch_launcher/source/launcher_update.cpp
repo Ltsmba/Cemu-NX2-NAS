@@ -31,9 +31,9 @@
 namespace
 {
 	constexpr char kLatestReleaseUrl[] =
-		"https://api.github.com/repos/Ltsmba/Cemu-nx-NAS/releases/latest";
+		"https://api.github.com/repos/Ltsmba/Cemu-NX2-NAS/releases/latest";
 	constexpr char kReleaseAssetPrefix[] =
-		"https://github.com/Ltsmba/Cemu-nx-NAS/releases/download/";
+		"https://github.com/Ltsmba/Cemu-NX2-NAS/releases/download/";
 	constexpr std::size_t kMaxReleaseResponse = 2 * 1024 * 1024;
 	constexpr std::uint64_t kMinimumNroSize = 1024 * 1024;
 	constexpr std::uint64_t kMaximumNroSize = 512ULL * 1024 * 1024;

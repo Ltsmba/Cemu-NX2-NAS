@@ -8,7 +8,7 @@ It's written in C/C++ and is being actively developed with new features and fixe
 
 Cemu is currently only available for 64-bit Windows, Linux & macOS devices.
 
-## Cemu-nx NAS: play your Wii U library from your NAS, locally or remotely
+## Cemu-NX2 NAS: play your Wii U library from your NAS, locally or remotely
 
 This is a fork of [Cemu-nx](https://github.com/NaGaa95/Cemu-nx) for the Nintendo Switch 2.
 It lets you keep your Wii U games on a NAS or PC and play them on the Switch 2 without
@@ -74,8 +74,8 @@ to Drako3D automatically.
 
 ## Download
 
-Download the latest Cemu-nx NAS release from this repository's
-[Releases page](https://github.com/Ltsmba/Cemu-nx-NAS/releases).
+Download the latest Cemu-NX2 NAS release from this repository's
+[Releases page](https://github.com/Ltsmba/Cemu-NX2-NAS/releases).
 
 For Cemu on Windows, Linux and Mac, see the official
 [Cemu releases](https://github.com/cemu-project/Cemu/releases/).
@@ -89,7 +89,7 @@ engine is included prebuilt; rebuilding it needs Rust, see [dependencies/tsnx/RE
 ## Issues
 
 Problems with the NAS or Tailscale features of this fork should be filed in this
-repository's [Issues](https://github.com/Ltsmba/Cemu-nx-NAS/issues), not with the Cemu team.
+repository's [Issues](https://github.com/Ltsmba/Cemu-NX2-NAS/issues), not with the Cemu team.
 
 Issues with the emulator itself should be filed using [GitHub Issues](https://github.com/cemu-project/Cemu/issues).  
 The old bug tracker can be found at [bugs.cemu.info](https://bugs.cemu.info) and still contains relevant issues and feature suggestions.

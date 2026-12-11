@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Based on tailscale-nx (https://github.com/UnderwaterOverground/tailscale-nx),
 // native/interpose/interpose.cpp at 1.4.2.
-// Modified for Cemu-nx NAS, 2026-12: instead of being preloaded into a process, the
+// Modified for Cemu-NX2 NAS, 2026-12: instead of being preloaded into a process, the
 // wrappers are reached by #define from tsnx_interpose.h and tsnx_smb2_sockets.h, so
 // only the code that includes those headers goes through the tailnet.
 

@@ -187,7 +187,7 @@ if(NINTENDO_SWITCH2)
 set(SWITCH_MESA_SDK_ROOT "${CMAKE_SOURCE_DIR}/dependencies/switch2_mesa_sdk"
 	CACHE PATH "Path to the Switch 2 Mesa SDK prepared by dist/switch/deps/prepare_mesa_sdk_switch2.sh")
 set(SWITCH2_MESA_OBJECT "${SWITCH_MESA_SDK_ROOT}/libvulkan_local.o")
-# Cemu-nx NAS: the Mesa SDK is optional. The drako3d core (CEMU_SWITCH_DEKO3D_RUNTIME=ON) compiles shaders
+# Cemu-NX2 NAS: the Mesa SDK is optional. The drako3d core (CEMU_SWITCH_DEKO3D_RUNTIME=ON) compiles shaders
 # with libuam2rt (dependencies/uam2rt) and never links libmesa_local.a; without the SDK, the Vulkan core
 # links the public OunceVK driver (below). So the SDK's files are only checked when the SDK is present.
 if(NOT CEMU_SWITCH_DEKO3D_RUNTIME AND EXISTS "${SWITCH_MESA_SDK_ROOT}")
@@ -220,7 +220,7 @@ if(ENABLE_VULKAN OR ENABLE_OPENGL)
 			stdc++
 			m)
 	else()
-		# Cemu-nx NAS: without the private Mesa SDK, use the system OunceVK driver
+		# Cemu-NX2 NAS: without the private Mesa SDK, use the system OunceVK driver
 		# (devkitPro package ouncevk), but LOCALIZED (libouncevk_local.o): Cemu's Vulkan
 		# renderer owns the public vk* names as dispatch-table function pointers
 		# (VK_NO_PROTOTYPES loader pattern, bootstrapped via vk_icdGetInstanceProcAddr),

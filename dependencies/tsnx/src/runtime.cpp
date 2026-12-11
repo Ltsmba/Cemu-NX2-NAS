@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // From tailscale-nx (https://github.com/UnderwaterOverground/tailscale-nx),
 // native/runtime/runtime.cpp at 1.4.2.
-// Modified for Cemu-nx NAS, 2026-12: the POSIX Taildrop folder support is compiled
+// Modified for Cemu-NX2 NAS, 2026-12: the POSIX Taildrop folder support is compiled
 // out on the Switch (TSNX_NO_POSIX_FS), because Cemu does not use Taildrop.
 
 #include "runtime.hpp"

@@ -2,7 +2,7 @@
 // the Switch 2's Ampere GPU), whose DKSH is complete as returned. Built into the uam library for the renderer and
 // lsfg-deko3d alike.
 //
-// Modified for Cemu-nx NAS, 2026-12: the public libuam2rt takes SPIR-V rather than GLSL, so the GLSL both callers
+// Modified for Cemu-NX2 NAS, 2026-12: the public libuam2rt takes SPIR-V rather than GLSL, so the GLSL both callers
 // produce (SPIRV-Cross output) goes through glslang first. Bindings carry over unchanged (descriptor set 0).
 
 #include "Cafe/HW/Latte/Renderer/Deko3D/UamBridge.h"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cemu-nx NAS: prepare the public OunceVK driver (devkitPro package ouncevk) for the Switch 2 Vulkan core, for builds
+# Cemu-NX2 NAS: prepare the public OunceVK driver (devkitPro package ouncevk) for the Switch 2 Vulkan core, for builds
 # without the private Switch 2 Mesa SDK. Output: dependencies/ouncevk_local/libouncevk_local.o (ignored by Git).
 #
 # Cemu's Vulkan renderer defines the public vk* names itself, as dispatch-table function pointers (the

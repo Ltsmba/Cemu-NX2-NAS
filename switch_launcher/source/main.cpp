@@ -326,7 +326,7 @@ static const Choice C_bool[]     = { {"Off","false"}, {"On","true"} };
 static const Choice C_bool01[]   = { {"Off","0"}, {"On","1"} };
 static const Choice C_audioBackend[] = { {"audren","audren"}, {"audout","audout"} };
 #if defined(__SWITCH2__)
-// Cemu-nx NAS: no OpenGL entries; the OpenGL backends need the private Switch 2 Mesa SDK (see normalizeRenderer).
+// Cemu-NX2 NAS: no OpenGL entries; the OpenGL backends need the private Switch 2 Mesa SDK (see normalizeRenderer).
 static const Choice C_backend[]  = { {"Drako3D","deko3d"}, {"Vulkan (NVK)","vk"} };
 #else
 static const Choice C_backend[]  = { {"Deko3D","deko3d"}, {"Vulkan (NVK)","vk"}, {"OpenGL (NVC0)","gl"},
@@ -969,7 +969,7 @@ static void detectSystemLanguage() {
 }
 
 #if defined(__SWITCH2__)
-// Cemu-nx NAS: the Switch 2 build ships the drako3d and Vulkan cores only (the OpenGL backends need the private
+// Cemu-NX2 NAS: the Switch 2 build ships the drako3d and Vulkan cores only (the OpenGL backends need the private
 // Switch 2 Mesa SDK), so a saved OpenGL choice (NVC0 or Zink) moves to the default renderer.
 static bool normalizeRenderer(Store &values) {
   const char *renderer=storeGet(values,"Wrapper/Renderer",nullptr);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Part of Cemu-nx NAS. Uses tailscale-nx's socket virtualization layer.
+// Part of Cemu-NX2 NAS. Uses tailscale-nx's socket virtualization layer.
 
 // Route libsmb2's socket calls through Tailscale's virtualization layer.
 //

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Switch 2 (kaiHEN) core: cemu_core.nro (Vulkan; OpenGL too with the private Mesa SDK), or the drako3d core
 # with CEMU_SWITCH_DEKO3D_RUNTIME=ON. Needs ounce-devkit in $DEVKITPRO.
-# Cemu-nx NAS: the Switch 2 Mesa SDK (mesa-nx) is optional. Without it, the Vulkan core links the public OunceVK driver
+# Cemu-NX2 NAS: the Switch 2 Mesa SDK (mesa-nx) is optional. Without it, the Vulkan core links the public OunceVK driver
 # (dist/switch/localize_ouncevk.sh); the drako3d core always uses libuam2rt (dependencies/uam2rt) and the patched
 # drako3d (dist/switch/deps/build_drako3d_switch2.sh, run here when it is not installed yet).
 #

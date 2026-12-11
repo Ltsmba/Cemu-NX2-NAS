@@ -32,7 +32,7 @@ if(CEMU_SWITCH_DEKO3D_RUNTIME)
     set(ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
 else()
     set(ENABLE_DEKO3D OFF CACHE BOOL "" FORCE)
-    # Cemu-nx NAS: was ON. We render via Vulkan/OunceVK only (the system Ampere driver),
+    # Cemu-NX2 NAS: was ON. We render via Vulkan/OunceVK only (the system Ampere driver),
     # so the Mesa-GL backend is unneeded and would force the private Mesa SDK.
     set(ENABLE_OPENGL OFF CACHE BOOL "" FORCE)
     set(ENABLE_VULKAN ON CACHE BOOL "" FORCE)
