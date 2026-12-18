@@ -1,24 +1,19 @@
-# **Cemu - Wii U emulator**
+# Cemu-NX2 NAS: Wii U emulator for Nintendo Switch 2 with NAS and Tailscale support
 
-[![Build Process](https://github.com/cemu-project/Cemu/actions/workflows/build.yml/badge.svg)](https://github.com/cemu-project/Cemu/actions/workflows/build.yml)
-[![Discord](https://img.shields.io/discord/286429969104764928?label=Cemu&logo=discord&logoColor=FFFFFF)](https://discord.gg/5psYsup)
+[![Latest release](https://img.shields.io/github/v/release/Ltsmba/Cemu-NX2-NAS?label=release)](https://github.com/Ltsmba/Cemu-NX2-NAS/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Ltsmba/Cemu-NX2-NAS/total)](https://github.com/Ltsmba/Cemu-NX2-NAS/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/release%20license-GPL--3.0--or--later-blue)](#license)
 
-This is the code repository of Cemu, a Wii U emulator that is able to run most Wii U games and homebrew in a playable state.
-It's written in C/C++ and is being actively developed with new features and fixes.
+**Play your Wii U library on the Nintendo Switch 2 straight from your NAS or PC, at home over
+your network share or anywhere through built-in Tailscale.**
 
-Cemu is currently only available for 64-bit Windows, Linux & macOS devices.
+Cemu-NX2 NAS is a fork of [Cemu-nx](https://github.com/NaGaa95/Cemu-nx) by naga, the Switch port
+of the [Cemu](https://github.com/cemu-project/Cemu) Wii U emulator. It runs on the Nintendo
+Switch 2 with kaiHEN. Instead of copying games to the microSD card, you keep them on a NAS or PC
+and Cemu loads them over SMB (Windows file sharing).
 
-## Cemu-NX2 NAS: play your Wii U library from your NAS, locally or remotely
-
-This is a fork of [Cemu-nx](https://github.com/NaGaa95/Cemu-nx) for the Nintendo Switch 2.
-It lets you keep your Wii U games on a NAS or PC and play them on the Switch 2 without
-copying them to the microSD card.
-
-Load/stream games locally over your network share, OR activate [Tailscale](https://tailscale.com)
-to load/stream games from a NAS remotely. A direct Tailscale connection is recommended;
-a DERP connection is not recommended. (DERP is Tailscale's fallback: when two devices
-can't connect directly, their traffic is passed through Tailscale's shared relay servers,
-which is much slower.) 100 Mbit upload speed or better is recommended for Tailscale usage.
+**[Download the latest release](https://github.com/Ltsmba/Cemu-NX2-NAS/releases/latest)**: one
+file, `cemu-nx2.nro`. See [Install](#install).
 
 ![The Network screen: Tailscale sign-in, on/off switch and status](docs/images/network-tailscale.png)
 
@@ -30,8 +25,21 @@ which is much slower.) 100 Mbit upload speed or better is recommended for Tailsc
 - Various fixes to SMB transfer speed to allow loading/streaming a game via SMB/Tailscale.
 - **Built-in Tailscale.** Sign in from Settings › Network by scanning a QR code with your
   phone. Your home library is then available wherever the Switch 2 has internet.
+- **Two renderers:** Drako3D (the default) and Vulkan (NVK).
 - A game counter now displays total indexed games in the upper right.
 - Cover art downloading now shows a progress indicator.
+
+### Install
+
+This fork runs on the Nintendo Switch 2 (kaiHEN) only. Put `cemu-nx2.nro` in
+`sdmc:/switch/cemu/`, replacing the stock Cemu-nx file. Your settings, keys and game
+library are kept. On the Switch the app is listed as "Cemu NAS". New versions of this fork
+are offered in the app under Settings › Check for updates.
+
+**Renderers:** the Switch 2 build has two renderers, **Drako3D** (the default) and
+**Vulkan (NVK)**. Choose one under Settings › Graphics › Renderer, or per game in that game's
+settings. The OpenGL renderers of stock Cemu-nx are not included. If a game or your global settings used OpenGL, the app switches it
+to Drako3D automatically.
 
 ### Setup
 
@@ -48,6 +56,28 @@ which is much slower.) 100 Mbit upload speed or better is recommended for Tailsc
 3. Add your share using the NAS's Tailscale address (it starts with `100.`) instead of its
    home network address.
 
+A direct Tailscale connection is recommended; a DERP connection is not. (DERP is Tailscale's
+fallback: when two devices can't connect directly, their traffic is passed through Tailscale's
+shared relay servers, which is much slower.) 100 Mbit upload speed or better is recommended
+for Tailscale usage.
+
+## Download
+
+Download the latest Cemu-NX2 NAS release from this repository's
+[Releases page](https://github.com/Ltsmba/Cemu-NX2-NAS/releases).
+
+For Cemu on Windows, Linux and Mac, see the official
+[Cemu releases](https://github.com/cemu-project/Cemu/releases/).
+
+## About Cemu
+
+[![Build Process](https://github.com/cemu-project/Cemu/actions/workflows/build.yml/badge.svg)](https://github.com/cemu-project/Cemu/actions/workflows/build.yml)
+[![Discord](https://img.shields.io/discord/286429969104764928?label=Cemu&logo=discord&logoColor=FFFFFF)](https://discord.gg/5psYsup)
+
+Cemu is a Wii U emulator that is able to run most Wii U games and homebrew in a playable state.
+It's written in C/C++ and is being actively developed with new features and fixes. The official
+Cemu runs on 64-bit Windows, Linux and macOS; this fork is for the Nintendo Switch 2 only.
+
 ### Links:
  - [Open Source Announcement](https://www.reddit.com/r/cemu/comments/wwa22c/cemu_20_announcement_linux_builds_opensource_and/)
  - [Official Website](https://cemu.info)
@@ -59,26 +89,6 @@ which is much slower.) 100 Mbit upload speed or better is recommended for Tailsc
 #### Other relevant repositories:
  - [Cemu-Language](https://github.com/cemu-project/Cemu-Language)
  - [Cemu's Community Graphic Packs](https://github.com/cemu-project/cemu_graphic_packs)
-
-## Nintendo Switch 2
-
-This fork runs on the Nintendo Switch 2 (kaiHEN) only. Put `cemu-nx2.nro` in
-`sdmc:/switch/cemu/`, replacing the stock Cemu-nx file. Your settings, keys and game
-library are kept. New versions of this fork are offered in the app under
-Settings › Check for updates.
-
-**Renderers:** the Switch 2 build has two renderers, **Drako3D** (the default) and
-**Vulkan (NVK)**. Choose one under Settings › Graphics › Renderer, or per game in that game's
-settings. The OpenGL renderers of stock Cemu-nx are not included. If a game or your global settings used OpenGL, the app switches it
-to Drako3D automatically.
-
-## Download
-
-Download the latest Cemu-NX2 NAS release from this repository's
-[Releases page](https://github.com/Ltsmba/Cemu-NX2-NAS/releases).
-
-For Cemu on Windows, Linux and Mac, see the official
-[Cemu releases](https://github.com/cemu-project/Cemu/releases/).
 
 ## Build Instructions
 
@@ -103,7 +113,7 @@ Cemu is licensed under the [Mozilla Public License 2.0](/LICENSE.txt). Files in 
 `third_party` directories, and some individual files in `src`, are excepted: they stay under their
 original licenses, as stated in each file's header or in the license file next to it.
 
-**Release builds of Cemu NAS are distributed under the [GNU GPL v3.0 or later](/LICENSE.GPLv3.txt).**
+**Release builds of Cemu-NX2 NAS are distributed under the [GNU GPL v3.0 or later](/LICENSE.GPLv3.txt).**
 The `.nro` you download combines Cemu (MPL 2.0) with GPL-licensed code:
 
 | Component | License | What it does |
